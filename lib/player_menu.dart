@@ -1,6 +1,8 @@
+import 'app_build.dart';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:media_kit/media_kit.dart';
 
 import 'models.dart';
 import 'episode_browser.dart';
@@ -9,7 +11,7 @@ import 'video_enhancement.dart';
 import 'video_enhancement_settings.dart';
 import 'diary_service.dart';
 
-enum PlayerMenuSection { episodes, speed, quality, settings }
+enum PlayerMenuSection { episodes, speed, quality, subtitles, settings }
 
 class PlayerMenu extends StatefulWidget {
   const PlayerMenu({
@@ -32,6 +34,15 @@ class PlayerMenu extends StatefulWidget {
     this.preloadStatus = '',
     this.enhancement,
     this.onCompareEnhancement,
+    this.subtitleTracks = const [],
+    this.subtitleTrackId = 'auto',
+    this.subtitleDelay = 0,
+    this.subtitleFontSize = 55,
+    this.onSubtitle,
+    this.onSubtitleFile,
+    this.onSubtitleDelay,
+    this.onSubtitleFontSize,
+    this.onDownload,
   });
 
   final PlayerMenuSection section;
@@ -49,7 +60,16 @@ class PlayerMenu extends StatefulWidget {
   final String preloadStatus;
   final VideoEnhancementController? enhancement;
   final VoidCallback? onCompareEnhancement;
+  final List<SubtitleTrack> subtitleTracks;
+  final String subtitleTrackId;
+  final double subtitleDelay;
+  final int subtitleFontSize;
+  final ValueChanged<String>? onSubtitle;
+  final Future<void> Function()? onSubtitleFile;
+  final Future<void> Function(double delta)? onSubtitleDelay;
+  final Future<void> Function(int delta)? onSubtitleFontSize;
   final ValueChanged<int> onEpisode;
+  final Future<void> Function(List<Episode>)? onDownload;
   final Future<void> Function(PlaybackPreferences) onPreferences;
   final Future<void> Function() onFavorite;
 
@@ -85,6 +105,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
       PlayerMenuSection.episodes => '选集 · 共 ${widget.episodes.length} 集',
       PlayerMenuSection.speed => '播放倍速',
       PlayerMenuSection.quality => '清晰度',
+      PlayerMenuSection.subtitles => '字幕',
       PlayerMenuSection.settings => '播放设置',
     };
     return Dialog(
@@ -134,6 +155,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
                       currentIndex: widget.currentIndex,
                       keyPrefix: 'menu-episode',
                       onSelected: widget.onEpisode,
+                      onDownload: widget.onDownload,
                     )
                   : SingleChildScrollView(
                       padding: const EdgeInsets.fromLTRB(18, 4, 18, 20),
@@ -239,6 +261,126 @@ class _PlayerMenuState extends State<PlayerMenu> {
             ),
             onCompare: widget.onCompareEnhancement ?? () {},
           ),
+        if (widget.section == PlayerMenuSection.subtitles) ...[
+          Text(
+            widget.subtitleTracks.isEmpty
+                ? '当前视频没有内嵌字幕轨。可以加载外挂字幕文件（.srt / .ass / .ssa / .vtt）。'
+                : '当前视频有 ${widget.subtitleTracks.length} 条内嵌字幕轨，也可以加载外挂字幕文件（.srt / .ass / .ssa / .vtt）。',
+            style: helperStyle,
+          ),
+          const SizedBox(height: 12),
+          RadioGroup<String>(
+            groupValue: widget.subtitleTrackId,
+            onChanged: _busy
+                ? (_) {}
+                : (value) {
+                    if (value == null) return;
+                    _run(() async => widget.onSubtitle?.call(value));
+                  },
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const RadioListTile<String>(
+                  key: ValueKey('menu-subtitle-auto'),
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  title: Text('自动选择'),
+                  value: 'auto',
+                ),
+                const RadioListTile<String>(
+                  key: ValueKey('menu-subtitle-no'),
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  title: Text('关闭字幕'),
+                  value: 'no',
+                ),
+                for (final track in widget.subtitleTracks.where(
+                  (track) => !track.uri && !track.data,
+                ))
+                  RadioListTile<String>(
+                    key: ValueKey('menu-subtitle-${track.id}'),
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    title: Text(
+                      track.title?.isNotEmpty == true
+                          ? track.title!
+                          : track.language?.isNotEmpty == true
+                          ? track.language!
+                          : '字幕轨 ${track.id}',
+                    ),
+                    subtitle:
+                        track.title?.isNotEmpty == true &&
+                            track.language?.isNotEmpty == true
+                        ? Text(track.language!)
+                        : null,
+                    value: track.id,
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            key: const ValueKey('menu-subtitle-file'),
+            onPressed: _busy
+                ? null
+                : () => _run(widget.onSubtitleFile ?? () async {}),
+            icon: const Icon(Icons.folder_open_rounded),
+            label: const Text('打开字幕文件…'),
+          ),
+          const SizedBox(height: 20),
+          Text(
+            '字幕延迟：${widget.subtitleDelay > 0 ? '+' : ''}${widget.subtitleDelay.toStringAsFixed(1)} 秒'
+            '（字幕比画面快就选"延后"，慢就选"提前"）',
+            style: helperStyle,
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              OutlinedButton(
+                key: const ValueKey('menu-subtitle-earlier'),
+                onPressed: () => widget.onSubtitleDelay?.call(-0.5),
+                child: const Text('提前 0.5s'),
+              ),
+              OutlinedButton(
+                key: const ValueKey('menu-subtitle-later'),
+                onPressed: () => widget.onSubtitleDelay?.call(0.5),
+                child: const Text('延后 0.5s'),
+              ),
+              OutlinedButton(
+                key: const ValueKey('menu-subtitle-delay-reset'),
+                onPressed: widget.subtitleDelay == 0
+                    ? null
+                    : () => widget.onSubtitleDelay?.call(-widget.subtitleDelay),
+                child: const Text('重置延迟'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 20),
+          Text('字幕大小：${widget.subtitleFontSize}', style: helperStyle),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              OutlinedButton(
+                key: const ValueKey('menu-subtitle-smaller'),
+                onPressed: widget.subtitleFontSize <= 30
+                    ? null
+                    : () => widget.onSubtitleFontSize?.call(-5),
+                child: const Text('减小'),
+              ),
+              OutlinedButton(
+                key: const ValueKey('menu-subtitle-larger'),
+                onPressed: widget.subtitleFontSize >= 90
+                    ? null
+                    : () => widget.onSubtitleFontSize?.call(5),
+                child: const Text('增大'),
+              ),
+            ],
+          ),
+        ],
         if (all && widget.showDanmaku) ...[
           SwitchListTile.adaptive(
             key: const ValueKey('player-danmaku-enabled'),
@@ -305,12 +447,13 @@ class _PlayerMenuState extends State<PlayerMenu> {
             label: Text(widget.favorite ? '取消追剧' : '加入追剧'),
           ),
           const SizedBox(height: 12),
-          OutlinedButton.icon(
-            key: const ValueKey('player-diary-btn'),
-            onPressed: () => DiaryService.showDiaryDialog(context),
-            icon: const Icon(Icons.receipt_long_rounded),
-            label: const Text('查看播放调试日记'),
-          ),
+          if (appMaintenanceEntriesVisible)
+            OutlinedButton.icon(
+              key: const ValueKey('player-diary-btn'),
+              onPressed: () => DiaryService.showDiaryDialog(context),
+              icon: const Icon(Icons.receipt_long_rounded),
+              label: const Text('查看播放调试日记'),
+            ),
           const SizedBox(height: 20),
           Text(
             widget.mobile
@@ -324,7 +467,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
   }
 }
 
-class PlayerEpisodeGrid extends StatelessWidget {
+class PlayerEpisodeGrid extends StatefulWidget {
   const PlayerEpisodeGrid({
     super.key,
     required this.episodes,
@@ -333,6 +476,7 @@ class PlayerEpisodeGrid extends StatelessWidget {
     this.keyPrefix = 'play-episode',
     this.compact = false,
     this.title = '选集',
+    this.onDownload,
   });
   final List<Episode> episodes;
   final int currentIndex;
@@ -340,15 +484,129 @@ class PlayerEpisodeGrid extends StatelessWidget {
   final String keyPrefix;
   final bool compact;
   final String title;
+  final Future<void> Function(List<Episode>)? onDownload;
   @override
-  Widget build(BuildContext context) => EpisodeBrowser(
-    episodes: episodes,
-    currentNumber: episodes.isEmpty
-        ? null
-        : episodes[currentIndex.clamp(0, episodes.length - 1)].number,
-    onSelected: onSelected,
-    keyPrefix: keyPrefix,
-    compact: compact,
-    title: title,
+  State<PlayerEpisodeGrid> createState() => _PlayerEpisodeGridState();
+}
+
+class _PlayerEpisodeGridState extends State<PlayerEpisodeGrid> {
+  final _selected = <int>{};
+  bool _submitting = false;
+  List<Episode> get _choices => {
+    for (final episode in widget.episodes.where((e) => !e.vip))
+      episode.number: episode,
+  }.values.toList();
+
+  Future<void> _download({bool all = false}) async {
+    if (_submitting || widget.onDownload == null) return;
+    final choices = _choices
+        .where((e) => all || _selected.contains(e.number))
+        .toList();
+    if (choices.isEmpty) return;
+    if (choices.length > 500) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('一次最多下载 500 集，请按分组选集')));
+      return;
+    }
+    setState(() => _submitting = true);
+    try {
+      await widget.onDownload!(choices);
+      if (mounted) setState(_selected.clear);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('$error')));
+      }
+    } finally {
+      if (mounted) setState(() => _submitting = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Column(
+    children: [
+      if (widget.onDownload != null)
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          child: Wrap(
+            spacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              TextButton.icon(
+                key: const ValueKey('player-select-all-downloads'),
+                onPressed: _submitting
+                    ? null
+                    : () => setState(() {
+                        if (_choices.every(
+                          (e) => _selected.contains(e.number),
+                        )) {
+                          _selected.clear();
+                        } else {
+                          _selected.addAll(
+                            _choices.take(500).map((e) => e.number),
+                          );
+                        }
+                      }),
+                icon: Icon(
+                  _choices.isNotEmpty &&
+                          _choices.every((e) => _selected.contains(e.number))
+                      ? Icons.check_box
+                      : Icons.check_box_outline_blank,
+                  size: 18,
+                ),
+                label: const Text('全选'),
+              ),
+              TextButton(
+                key: const ValueKey('player-download-all'),
+                onPressed: _submitting || _choices.isEmpty
+                    ? null
+                    : () => _download(all: true),
+                child: const Text('全选下载'),
+              ),
+              FilledButton.tonalIcon(
+                key: const ValueKey('player-download-selected'),
+                onPressed: _submitting || _selected.isEmpty ? null : _download,
+                icon: const Icon(Icons.download_outlined, size: 18),
+                label: Text(
+                  _submitting ? '正在加入…' : '下载已选 · ${_selected.length} 集',
+                ),
+              ),
+            ],
+          ),
+        ),
+      if (widget.onDownload != null && widget.episodes.any((e) => e.vip))
+        const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          child: Text('付费分集需源站授权，不会自动购买', style: TextStyle(fontSize: 12)),
+        ),
+      Expanded(
+        child: EpisodeBrowser(
+          episodes: widget.episodes,
+          currentNumber: widget.episodes.isEmpty
+              ? null
+              : widget
+                    .episodes[widget.currentIndex.clamp(
+                      0,
+                      widget.episodes.length - 1,
+                    )]
+                    .number,
+          onSelected: widget.onSelected,
+          keyPrefix: widget.keyPrefix,
+          compact: widget.compact,
+          title: widget.title,
+          downloadSelection: _selected,
+          onDownloadToggle: widget.onDownload == null || _submitting
+              ? null
+              : (episode) => setState(() {
+                  if (!_selected.remove(episode.number) &&
+                      _selected.length < 500) {
+                    _selected.add(episode.number);
+                  }
+                }),
+        ),
+      ),
+    ],
   );
 }

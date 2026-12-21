@@ -32,6 +32,20 @@ type huangguoBrowserTransport struct {
 	newClient func(string) (browserHTTPClient, error)
 }
 
+var duanjuBrowserHosts = func() map[string]bool {
+	hosts := map[string]bool{}
+	for _, spec := range duanjuProviderCatalog {
+		if !spec.Browser {
+			continue
+		}
+		if parsed, err := url.Parse(spec.Base); err == nil && parsed.Host != "" {
+			hosts[strings.ToLower(parsed.Host)] = true
+		}
+	}
+	return hosts
+}()
+
+// newHuangguoBrowserTransport 创建黄果浏览器传输层。
 func newHuangguoBrowserTransport(base http.RoundTripper, downloader *Downloader) *huangguoBrowserTransport {
 	configured, _ := url.Parse(downloader.providerBaseURL(sourceHuangguoVideo))
 	transport := &huangguoBrowserTransport{
@@ -43,12 +57,16 @@ func newHuangguoBrowserTransport(base http.RoundTripper, downloader *Downloader)
 	return transport
 }
 
+// matches 判断请求是否满足黄果浏览器传输层的匹配条件。
 func (transport *huangguoBrowserTransport) matches(request *http.Request) bool {
 	return (request.Method == http.MethodGet || request.Method == http.MethodHead) &&
 		(request.URL.Scheme == "http" || request.URL.Scheme == "https") &&
-		(strings.EqualFold(request.URL.Host, transport.host) || strings.EqualFold(request.URL.Hostname(), "huangguo.video"))
+		(strings.EqualFold(request.URL.Host, transport.host) ||
+			strings.EqualFold(request.URL.Hostname(), "huangguo.video") ||
+			duanjuBrowserHosts[strings.ToLower(request.URL.Hostname())])
 }
 
+// createClient 取得create请求使用的客户端。
 func (transport *huangguoBrowserTransport) createClient(proxy string) (browserHTTPClient, error) {
 	idleTimeout := 90 * time.Second
 	options := []tlsclient.HttpClientOption{
@@ -56,7 +74,7 @@ func (transport *huangguoBrowserTransport) createClient(proxy string) (browserHT
 		tlsclient.WithRandomTLSExtensionOrder(),
 		tlsclient.WithDisableHttp3(),
 		tlsclient.WithNotFollowRedirects(),
-		tlsclient.WithTimeoutSeconds(45),
+		tlsclient.WithTimeoutSeconds(60),
 		tlsclient.WithProxyUrl(proxy),
 		tlsclient.WithCookieJar(tlsclient.NewCookieJar()),
 		tlsclient.WithTransportOptions(&tlsclient.TransportOptions{
@@ -70,6 +88,7 @@ func (transport *huangguoBrowserTransport) createClient(proxy string) (browserHT
 	return tlsclient.NewHttpClient(tlsclient.NewNoopLogger(), options...)
 }
 
+// client 取得黄果浏览器传输层使用的客户端。
 func (transport *huangguoBrowserTransport) client(request *http.Request) (browserHTTPClient, error) {
 	transport.mu.Lock()
 	defer transport.mu.Unlock()
@@ -100,6 +119,7 @@ func (transport *huangguoBrowserTransport) client(request *http.Request) (browse
 	return client, nil
 }
 
+// huangguoBrowserHeaders 返回黄果浏览器请求头。
 func huangguoBrowserHeaders(request *http.Request) fhttp.Header {
 	headers := fhttp.Header{
 		"sec-ch-ua":                 {`"Chromium";v="150", "Google Chrome";v="150", "Not_A Brand";v="24"`},
@@ -114,6 +134,14 @@ func huangguoBrowserHeaders(request *http.Request) fhttp.Header {
 		"sec-fetch-dest":            {"document"},
 		"accept-language":           {"zh-CN,zh;q=0.9"},
 		fhttp.HeaderOrderKey:        {"sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "upgrade-insecure-requests", "user-agent", "accept", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-user", "sec-fetch-dest", "referer", "accept-encoding", "accept-language", "cookie"},
+	}
+	if duanjuSourceForHost(request.URL.Hostname()) == sourcePiguo {
+		userAgent := firstNonEmpty(request.Header.Get("User-Agent"), piguoBrowserUserAgent)
+		secChUa, secChUaMobile, secChUaPlatform := piguoBrowserClientHints(userAgent)
+		headers["sec-ch-ua"] = []string{firstNonEmpty(request.Header.Get("Sec-CH-UA"), secChUa)}
+		headers["sec-ch-ua-mobile"] = []string{firstNonEmpty(request.Header.Get("Sec-CH-UA-Mobile"), secChUaMobile)}
+		headers["sec-ch-ua-platform"] = []string{firstNonEmpty(request.Header.Get("Sec-CH-UA-Platform"), secChUaPlatform)}
+		headers["user-agent"] = []string{userAgent}
 	}
 	if mode := request.Header.Get("Sec-Fetch-Mode"); mode != "" && mode != "navigate" {
 		headers["accept"] = []string{firstNonEmpty(request.Header.Get("Accept"), "*/*")}
@@ -137,6 +165,37 @@ func huangguoBrowserHeaders(request *http.Request) fhttp.Header {
 	return headers
 }
 
+func piguoBrowserClientHints(userAgent string) (string, string, string) {
+	version := "150"
+	if marker := strings.Index(userAgent, "Chrome/"); marker >= 0 {
+		value := userAgent[marker+len("Chrome/"):]
+		if end := strings.IndexByte(value, '.'); end > 0 {
+			value = value[:end]
+		}
+		if value != "" && strings.IndexFunc(value, func(r rune) bool { return r < '0' || r > '9' }) < 0 {
+			version = value
+		}
+	}
+	brand := "Google Chrome"
+	if strings.Contains(userAgent, "; wv)") || strings.Contains(userAgent, " Version/4.0 ") {
+		brand = "Android WebView"
+	}
+	mobile := "?0"
+	platform := `"Windows"`
+	switch {
+	case strings.Contains(userAgent, "Android"):
+		mobile, platform = "?1", `"Android"`
+	case strings.Contains(userAgent, "iPhone") || strings.Contains(userAgent, "iPad"):
+		mobile, platform = "?1", `"iOS"`
+	case strings.Contains(userAgent, "Macintosh"):
+		platform = `"macOS"`
+	case strings.Contains(userAgent, "Linux"):
+		platform = `"Linux"`
+	}
+	return fmt.Sprintf(`"Chromium";v="%s", "%s";v="%s", "Not_A Brand";v="24"`, version, brand, version), mobile, platform
+}
+
+// standardBrowserHeaders 为请求补齐通用浏览器头字段。
 func standardBrowserHeaders(headers fhttp.Header) http.Header {
 	result := make(http.Header, len(headers))
 	for key, values := range headers {
@@ -145,6 +204,7 @@ func standardBrowserHeaders(headers fhttp.Header) http.Header {
 	return result
 }
 
+// RoundTrip 按黄果浏览器传输层策略执行单次 HTTP 请求并返回响应或错误。
 func (transport *huangguoBrowserTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	if !transport.matches(request) {
 		return transport.base.RoundTrip(request)
@@ -194,6 +254,7 @@ func (transport *huangguoBrowserTransport) RoundTrip(request *http.Request) (*ht
 	return result, nil
 }
 
+// CloseIdleConnections 关闭当前传输层持有的空闲连接。
 func (transport *huangguoBrowserTransport) CloseIdleConnections() {
 	transport.mu.Lock()
 	for key, client := range transport.clients {

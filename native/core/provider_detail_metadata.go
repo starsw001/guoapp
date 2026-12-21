@@ -4,10 +4,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"net/url"
+	"regexp"
 	"strings"
 )
 
+var huangguoVideoInitialMetadata = regexp.MustCompile(`(?is)<script\b[^>]*id=["']videoInitialData["'][^>]*>(.*?)</script>`)
+
+// parseHongguoSortDetail 解析红果排序详情。
 func parseHongguoSortDetail(body, id string) (Drama, error) {
 	row := nestedMap(routerLoaderMap(parseRouterData(body), "detail_page", "detail_"), "seriesDetail")
 	if mapString(row, "series_id", "series_id_str") != id || mapString(row, "series_name", "series_title") == "" {
@@ -23,6 +28,7 @@ func parseHongguoSortDetail(body, id string) (Drama, error) {
 	return patch, nil
 }
 
+// parseHuangguoSortDetail 解析黄果排序详情。
 func parseHuangguoSortDetail(body, pageURL string, patch Drama) (Drama, error) {
 	type entry struct {
 		Type      string `json:"@type"`
@@ -49,7 +55,7 @@ func parseHuangguoSortDetail(body, pageURL string, patch Drama) (Drama, error) {
 				continue
 			}
 			actual, err := url.Parse(firstNonEmpty(row.URL, row.ID))
-			if err != nil || actual.Host != "" && !strings.EqualFold(actual.Host, expected.Host) && providerSourceForURL(actual.String()) != patch.Source || strings.TrimRight(actual.Path, "/") != strings.TrimRight(expected.Path, "/") || row.Name == "" || patch.Source == sourceHuangguoAI && huangguoTitleNeedsRepair(row.Name, patch.SourceID) {
+			if err != nil || actual.Host != "" && !strings.EqualFold(actual.Host, expected.Host) && (patch.Source == sourceHuangguoAI || providerSourceForURL(actual.String()) != patch.Source) || strings.TrimRight(actual.Path, "/") != strings.TrimRight(expected.Path, "/") || row.Name == "" || patch.Source == sourceHuangguoAI && huangguoTitleNeedsRepair(row.Name, patch.SourceID) {
 				continue
 			}
 			matched = true
@@ -61,6 +67,9 @@ func parseHuangguoSortDetail(body, pageURL string, patch Drama) (Drama, error) {
 				patch.OnlineDate = date
 			}
 		}
+	}
+	if initial, ok := huangguoInitialMetadata(body, pageURL, patch); ok {
+		patch, matched = initial, true
 	}
 	if !matched {
 		return patch, fmt.Errorf("黄果详情没有返回所请求剧集的元数据")
@@ -91,6 +100,32 @@ func parseHuangguoSortDetail(body, pageURL string, patch Drama) (Drama, error) {
 	return patch, nil
 }
 
+func huangguoInitialMetadata(body, pageURL string, patch Drama) (Drama, bool) {
+	if patch.Source != sourceHuangguoAI {
+		return patch, false
+	}
+	_, owner, valid := huangguoWorkRoute(pageURL)
+	match := huangguoVideoInitialMetadata.FindStringSubmatch(body)
+	if !valid || len(match) < 2 {
+		return patch, false
+	}
+	var data map[string]any
+	if json.Unmarshal([]byte(html.UnescapeString(match[1])), &data) != nil {
+		return patch, false
+	}
+	if id := cleanID(mapString(data, "id", "videoId", "video_id")); id != "" && id != owner {
+		return patch, false
+	}
+	if title := firstHuangguoTitle(owner, mapString(data, "title", "seriesTitle", "series_name", "name")); title != "" {
+		patch.Title, patch.Name = title, title
+	}
+	if cover := providerCoverAddress(firstNonEmpty(mapString(data, "posterSrc", "poster_url"), mapString(data, "coverSrc", "cover_url")), pageURL); cover != "" {
+		patch.Cover, patch.CoverURL = cover, cover
+	}
+	return patch, true
+}
+
+// huangguoDetailMetadata 返回黄果详情元数据。
 func huangguoDetailMetadata(body, pageURL, source, sourceID string) Drama {
 	drama := Drama{ID: providerDramaID(source, sourceID), Source: source, SourceID: sourceID,
 		Title: firstNonEmpty(extractPageTitle(body), "短剧"), Desc: extractDescription(body), Tags: extractTags(body)}

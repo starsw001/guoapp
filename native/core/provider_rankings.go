@@ -11,21 +11,25 @@ import (
 )
 
 const rankingCacheTTL = 5 * time.Minute
+const rankingCacheMaxBytes = 16 << 20
+const rankingCacheMaxPages = 256
 
 type rankingBoard struct {
-	ID          string `json:"id"`
-	Source      string `json:"source"`
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	path        string
-	upstreamKey string
+	CategoryID   string `json:"categoryId,omitempty"`
+	CategoryName string `json:"categoryName,omitempty"`
+	ID           string `json:"id"`
+	Source       string `json:"source"`
+	Name         string `json:"name"`
+	Description  string `json:"description"`
+	path         string
+	upstreamKey  string
 }
 
 var rankingBoards = []rankingBoard{
-	{ID: "hongguo-hot", Source: sourceHongguo, Name: "总热播榜", Description: "红果观看、互动等综合热度；每日更新。", path: "hot-drama", upstreamKey: "hongguo"},
-	{ID: "hongguo-real", Source: sourceHongguo, Name: "真人剧榜", Description: "红果真人剧热播榜；每日更新。", path: "hot-real-drama", upstreamKey: "real"},
-	{ID: "hongguo-comic", Source: sourceHongguo, Name: "漫剧榜", Description: "红果漫剧热播榜；每日更新。", path: "hot-comic-drama", upstreamKey: "comic"},
-	{ID: "hongguo-ai", Source: sourceHongguo, Name: "AI剧榜", Description: "红果 AI 剧热播榜；每日更新。", path: "hot-ai-drama", upstreamKey: "ai"},
+	{ID: "hongguo-hot", Source: sourceHongguo, Name: "红果热播榜", Description: "红果观看、互动等综合热度；每日更新。", path: "hot-drama", upstreamKey: "hongguo"},
+	{ID: "hongguo-real", Source: sourceHongguo, Name: "真人剧热播榜", Description: "红果真人剧热播榜；每日更新。", path: "hot-real-drama", upstreamKey: "real"},
+	{ID: "hongguo-ai", Source: sourceHongguo, Name: "AI剧热播榜", Description: "红果 AI 剧热播榜；每日更新。", path: "hot-ai-drama", upstreamKey: "ai"},
+	{ID: "hongguo-comic", Source: sourceHongguo, Name: "漫剧热播榜", Description: "红果漫剧热播榜；每日更新。", path: "hot-comic-drama", upstreamKey: "comic"},
 	{ID: "huangdou-all", Source: sourceHuangdou, Name: "总榜", Description: "黄豆短剧总榜，保留站点返回的顺序。", upstreamKey: "all"},
 	{ID: "huangdou-mogai", Source: sourceHuangdou, Name: "魔改榜", Description: "黄豆站点魔改榜。", upstreamKey: "mogai"},
 	{ID: "huangdou-search", Source: sourceHuangdou, Name: "搜索榜", Description: "黄豆站点搜索榜。", upstreamKey: "search"},
@@ -33,7 +37,7 @@ var rankingBoards = []rankingBoard{
 	{ID: "huangdou-finish", Source: sourceHuangdou, Name: "完结榜", Description: "黄豆站点完结榜。", upstreamKey: "finish"},
 	{ID: "huangguo-hot", Source: sourceHuangguoAI, Name: "热播榜", Description: "黄果站点热播 TOP 20；每日更新。", path: "hot"},
 	{ID: "huangguo-recommend", Source: sourceHuangguoAI, Name: "推荐榜", Description: "黄果站点推荐 TOP 20。", path: "recommend"},
-	{ID: "huangguo-potential", Source: sourceHuangguoAI, Name: "潜力榜", Description: "黄果站点潜力 TOP 20。", path: "potential"},
+	{ID: "huangguo-potential", Source: sourceHuangguoAI, Name: "飙升榜", Description: "黄果站点近期增长最快 TOP 20。", path: "potential"},
 	{ID: "huangju-hot", Source: sourceHuangju, Name: "热门榜", Description: "剧果目录热门顺序，按源站返回顺序展示。"},
 	{ID: "huangju-new", Source: sourceHuangju, Name: "最新榜", Description: "剧果最新目录顺序，按源站返回顺序展示。", path: huangjuNewestCategory},
 	{ID: "yeguo-recommend", Source: sourceYeguo, Name: "目录榜", Description: "野果默认目录顺序，按源站返回顺序展示。"},
@@ -41,9 +45,11 @@ var rankingBoards = []rankingBoard{
 }
 
 type rankingItem struct {
-	Rank   int    `json:"rank"`
-	Drama  Drama  `json:"drama"`
-	Metric string `json:"metric,omitempty"`
+	Status          string `json:"status,omitempty"`
+	ReservationOnly bool   `json:"reservationOnly,omitempty"`
+	Rank            int    `json:"rank"`
+	Drama           Drama  `json:"drama"`
+	Metric          string `json:"metric,omitempty"`
 }
 
 type rankingPage struct {
@@ -65,29 +71,42 @@ type rankingCall struct {
 }
 
 type rankingCache struct {
-	mu      sync.Mutex
-	pages   map[string]rankingPage
-	pending map[string]*rankingCall
+	boards          []rankingBoard
+	boardsLoaded    bool
+	boardsFetchedAt time.Time
+	boardsPending   chan struct{}
+	mu              sync.Mutex
+	pages           map[string]rankingPage
+	pending         map[string]*rankingCall
 }
 
+// findRankingBoard 查找排行榜榜单。
 func findRankingBoard(id string) (rankingBoard, bool) {
 	for _, board := range rankingBoards {
 		if board.ID == id {
 			return board, true
 		}
 	}
+	if strings.HasPrefix(id, "hongguo-web-") {
+		if board, ok := hongguoRankingSpec(strings.TrimPrefix(id, "hongguo-web-")); ok && board.ID == id {
+			return board, true
+		}
+	}
 	return rankingBoard{}, false
 }
 
+// cloneRankingPage 复制排行榜页面。
 func cloneRankingPage(page rankingPage) rankingPage {
 	page.Items = append([]rankingItem{}, page.Items...)
 	return page
 }
 
+// singlePageRankingBoard 判断single页面排行榜榜单是否满足当前规则。
 func singlePageRankingBoard(board rankingBoard) bool {
 	return board.Source == sourceHuangguoAI || board.Source == sourceDSD
 }
 
+// rankingDramaWithoutImages 复制榜单作品信息并移除其中的图片字段。
 func rankingDramaWithoutImages(drama Drama) Drama {
 	drama.Cover, drama.CoverURL, drama.CoverURLSnake = nil, nil, nil
 	drama.Image, drama.ImageURL, drama.ImageURLSnake = nil, nil, nil
@@ -96,6 +115,7 @@ func rankingDramaWithoutImages(drama Drama) Drama {
 	return drama
 }
 
+// loadRankingPage 加载排行榜页面。
 func (d *Downloader) loadRankingPage(ctx context.Context, board rankingBoard, page int, refresh bool) (rankingPage, error) {
 	key := board.ID + ":" + strconv.Itoa(page)
 	cache := &d.rankings
@@ -137,14 +157,8 @@ func (d *Downloader) loadRankingPage(ctx context.Context, board rankingBoard, pa
 				}
 			}
 		}
-		if len(cache.pages) >= 128 {
-			oldestKey, oldest := "", time.Now()
-			for cachedKey, old := range cache.pages {
-				if old.FetchedAt.Before(oldest) {
-					oldestKey, oldest = cachedKey, old.FetchedAt
-				}
-			}
-			delete(cache.pages, oldestKey)
+		for len(cache.pages) >= d.cacheLimit("rankingPages") {
+			d.evictOldestRankingLocked()
 		}
 		cache.pages[key] = cloneRankingPage(result)
 		d.writeRankingCacheLocked()
@@ -160,6 +174,7 @@ func (d *Downloader) loadRankingPage(ctx context.Context, board rankingBoard, pa
 	return result, err
 }
 
+// fetchRankingPage 获取排行榜页面。
 func (d *Downloader) fetchRankingPage(ctx context.Context, board rankingBoard, page int) (rankingPage, error) {
 	switch board.Source {
 	case sourceHongguo:
@@ -188,6 +203,7 @@ func (d *Downloader) fetchRankingPage(ctx context.Context, board rankingBoard, p
 	}
 }
 
+// fetchCatalogRankingPage 获取目录排行榜页面。
 func (d *Downloader) fetchCatalogRankingPage(ctx context.Context, board rankingBoard, page int) (rankingPage, error) {
 	if singlePageRankingBoard(board) && page != 1 {
 		return rankingPage{}, errors.New("该榜单只有一页")

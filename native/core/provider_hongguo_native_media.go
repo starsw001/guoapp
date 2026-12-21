@@ -12,30 +12,53 @@ import (
 	"time"
 )
 
+const hongguoVideoModelPath = "/novel/player/video_model/v1/"
+
+// resolveHongguoAppMedia 解析红果App媒体。
 func (downloader *Downloader) resolveHongguoAppMedia(ctx context.Context, videoID string) (providerMedia, error) {
 	if !hongguoNumericID.MatchString(videoID) {
 		return providerMedia{}, errors.New("红果视频 ID 无效")
 	}
 	payload := map[string]any{
-		"video_id": videoID, "content_type": 1,
-		"biz_param": map[string]any{"need_all_video_definition": true, "video_platform": 3},
+		"video_id": videoID,
+		"biz_param": map[string]any{
+			"detail_page_version": 0, "device_level": 3, "disable_digg_stat": false,
+			"need_all_video_definition": true, "need_mp4_align": false, "use_os_player": false,
+			"use_server_dns": false, "video_platform": 1024,
+		},
 	}
-	result, err := downloader.hongguoAppRequest(ctx, http.MethodPost, "/novel/player/video_model/v1/", nil, payload)
+	result, err := downloader.hongguoAppRequest(ctx, http.MethodPost, hongguoVideoModelPath, nil, payload)
 	if err != nil {
 		return providerMedia{}, err
 	}
 	data := nestedMap(result, "data")
+	if id := mapString(data, "item_id", "episode_id", "video_id"); id != "" && id != videoID {
+		return providerMedia{}, errors.New("红果 App 返回了其他分集")
+	}
 	model, _ := data["video_model"].(map[string]any)
-	if encoded, ok := data["video_model"].(string); ok {
+	if encoded, ok := data["video_model"].(string); ok && encoded != "" {
+		if decoded, err := decodeHongguoBase64(encoded); err == nil && len(decoded) > 0 {
+			encoded = string(decoded)
+		}
 		decoder := json.NewDecoder(strings.NewReader(encoded))
 		decoder.UseNumber()
 		if err := decoder.Decode(&model); err != nil {
 			return providerMedia{}, errors.New("红果 App 播放信息格式异常")
 		}
 	}
+	if len(model) == 0 {
+		if data["video_list"] != nil {
+			model = map[string]any{
+				"video_list":     data["video_list"],
+				"video_duration": data["video_duration"],
+				"duration":       data["duration"],
+			}
+		}
+	}
 	return selectHongguoAppMedia(model)
 }
 
+// selectHongguoAppMedia 选择红果App媒体。
 func selectHongguoAppMedia(model map[string]any) (providerMedia, error) {
 	variants := anyList(model["video_list"])
 	if rows, ok := model["video_list"].(map[string]any); ok && len(variants) == 0 {
@@ -58,7 +81,7 @@ func selectHongguoAppMedia(model map[string]any) (providerMedia, error) {
 	for _, row := range variants {
 		variant, _ := row.(map[string]any)
 		meta := nestedMap(variant, "video_meta")
-		codec := strings.ToLower(mapString(meta, "codec_type"))
+		codec := strings.ToLower(firstNonEmpty(mapString(meta, "codec_type"), mapString(variant, "codec_type")))
 		if codec == "bytevc2" || strings.Contains(strings.ToLower(mapString(variant, "gear_des_key")), "bytevc2") {
 			continue
 		}
@@ -66,7 +89,7 @@ func selectHongguoAppMedia(model map[string]any) (providerMedia, error) {
 		if len(addresses) == 0 {
 			continue
 		}
-		media := providerMedia{Referer: "https://novel.snssdk.com/", Duration: time.Duration(duration * float64(time.Second))}
+		media := providerMedia{Direct: true, Referer: "https://novel.snssdk.com/", Duration: time.Duration(duration * float64(time.Second))}
 		encryption := nestedMap(variant, "encrypt_info")
 		spade := mapString(encryption, "spade_a")
 		if spade != "" || encryption["encrypt"] == true || mapString(encryption, "encryption_method") == "cenc-aes-ctr" {
@@ -78,7 +101,7 @@ func selectHongguoAppMedia(model map[string]any) (providerMedia, error) {
 			}
 		}
 		height, _ := strconv.Atoi(mapString(meta, "vheight"))
-		if definition, err := strconv.Atoi(hongguoQualityNumber.FindString(mapString(meta, "definition"))); err == nil && definition > 0 {
+		if definition, err := strconv.Atoi(hongguoQualityNumber.FindString(firstNonEmpty(mapString(meta, "definition"), mapString(variant, "definition", "quality_desc")))); err == nil && definition > 0 {
 			height = definition
 		} else if width, _ := strconv.Atoi(mapString(meta, "vwidth")); width > 0 && (height == 0 || width < height) {
 			height = width
@@ -107,36 +130,16 @@ func selectHongguoAppMedia(model map[string]any) (providerMedia, error) {
 	return providerMedia{}, errors.New("红果 App 未返回兼容的媒体，已跳过不支持的编码")
 }
 
+// hongguoMediaAddresses 从红果媒体响应中收集当前集的候选地址。
 func hongguoMediaAddresses(info map[string]any) []string {
 	var addresses []string
 	seen := map[string]bool{}
-	var add func(any)
-	add = func(value any) {
-		switch value := value.(type) {
-		case string:
-			address := strings.TrimSpace(value)
-			if len(address) > 8192 {
-				return
-			}
-			if !isProviderHTTPMediaURL(address) {
-				decoded, err := decodeHongguoBase64(address)
-				if err != nil {
-					return
-				}
-				address = strings.TrimSpace(string(decoded))
-			}
-			if isProviderHTTPMediaURL(address) && !seen[address] {
-				seen[address] = true
-				addresses = append(addresses, address)
-			}
-		case []any:
-			for _, item := range value {
-				add(item)
-			}
+	for _, value := range hongguoMultiCandidateURLs(info) {
+		checked, err := hongguoIssuedMediaURL(value)
+		if err == nil && !seen[checked] {
+			seen[checked] = true
+			addresses = append(addresses, checked)
 		}
-	}
-	for _, key := range []string{"main_url", "backup_url", "backup_url_1", "backup_url_2", "backup_urls", "url_list"} {
-		add(info[key])
 	}
 	return addresses
 }

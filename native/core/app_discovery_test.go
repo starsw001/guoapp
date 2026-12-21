@@ -12,6 +12,7 @@ import (
 	"testing"
 )
 
+// TestNativeCategoryAliasesAndDetailPersistence 验证「Native Category Aliases And Detail Persistence」回归场景。
 func TestNativeCategoryAliasesAndDetailPersistence(t *testing.T) {
 	for _, drama := range []Drama{
 		{CategoryName: "都市"}, {CategoryNameSnake: "都市"}, {TypeName: "都市"}, {TypeNameSnake: "都市"},
@@ -43,6 +44,7 @@ func TestNativeCategoryAliasesAndDetailPersistence(t *testing.T) {
 	}
 }
 
+// TestNativeRankingPermissionsAndPersistentCache 验证「Native Ranking Permissions And Persistent Cache」回归场景。
 func TestNativeRankingPermissionsAndPersistentCache(t *testing.T) {
 	for _, board := range rankingBoards {
 		err := nativeAuthorizeInput(nativeInput{Action: "rankings", Board: board.ID, Source: sourceHongguo})
@@ -69,6 +71,7 @@ func TestNativeRankingPermissionsAndPersistentCache(t *testing.T) {
 	}
 }
 
+// syntheticHEIC 返回syntheticHEIC。
 func syntheticHEIC(width uint32, external bool) []byte {
 	box := func(kind string, data ...[]byte) []byte {
 		body := bytes.Join(data, nil)
@@ -94,6 +97,7 @@ func syntheticHEIC(width uint32, external bool) []byte {
 	return append(box("ftyp", []byte{'m', 'i', 'f', '1', 0, 0, 0, 0, 'm', 'i', 'f', '1', 'h', 'e', 'i', 'c'}), meta...)
 }
 
+// TestNativeHEICPreparationUsesBoundedSyntheticData 验证「Native HEIC Preparation Uses Bounded Synthetic Data」回归场景。
 func TestNativeHEICPreparationUsesBoundedSyntheticData(t *testing.T) {
 	data := syntheticHEIC(16, false)
 	parsed, err := extractHEICImage(data)
@@ -124,6 +128,7 @@ func TestNativeHEICPreparationUsesBoundedSyntheticData(t *testing.T) {
 	}
 }
 
+// TestNativeCoverMetadataRejectsOtherDramaAndKeepsCurrentHost 验证「Native Cover Metadata Rejects Other Drama And Keeps Current Host」回归场景。
 func TestNativeCoverMetadataRejectsOtherDramaAndKeepsCurrentHost(t *testing.T) {
 	patch := Drama{ID: "huangguoai:100", Source: sourceHuangguoAI, SourceID: "100"}
 	body := `<script type="application/ld+json">{"@type":"VideoObject","url":"/detail/100/","name":"合成剧目","thumbnailUrl":"https://new-cover.example.test/synthetic.jpg"}</script>`
@@ -137,5 +142,30 @@ func TestNativeCoverMetadataRejectsOtherDramaAndKeepsCurrentHost(t *testing.T) {
 	d := &Downloader{providerHosts: map[string]string{sourceHuangdou: "https://mirror.example.test"}}
 	if got := nativeCoverReferer(d, sourceHuangdou, "https://new-cover.example.test/synthetic.img"); got != "https://mirror.example.test/home" {
 		t.Fatal("cover referer ignored active source mirror", got)
+	}
+}
+
+func TestHuangguoWorkMetadataPrefersInitialWorkFields(t *testing.T) {
+	patch := Drama{ID: "huangguoai:https://huangguoai.com/detail/12/", Source: sourceHuangguoAI, SourceID: "https://huangguoai.com/detail/12/"}
+	body := `<script type="application/ld+json">{"@type":"WebPage","url":"/video/12/","name":"神瞳觉醒 第一季","thumbnailUrl":"https://expired.example.test/work.jpg"}</script>
+<script type="application/ld+json">{"@type":"VideoObject","url":"/video/12/","name":"神瞳觉醒 第一季 第1集","thumbnailUrl":"https://expired.example.test/episode.jpg"}</script>
+<script id="videoInitialData">{"id":"12","title":"神瞳觉醒 第一季","posterSrc":"https://pic.drleao.cn/current.jpg?auth_key=fixture"}</script>`
+	fresh, err := parseHuangguoSortDetail(body, "https://huangguoai.com/video/12/", patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	normalized := nativeNormalize(fresh)
+	if normalized.Title != "神瞳觉醒 第一季" || normalized.Cover != "https://pic.drleao.cn/current.jpg?auth_key=fixture" {
+		t.Fatalf("wrong work metadata: %+v", normalized)
+	}
+	stale := nativeNormalize(Drama{ID: patch.ID, Source: sourceHuangguoAI, SourceID: patch.SourceID, Title: "神瞳觉醒 第一季 第一集"})
+	if stale.Title != "神瞳觉醒 第一季" {
+		t.Fatalf("first episode suffix survived: %q", stale.Title)
+	}
+	selected := nativeDrama{ID: patch.ID, Source: sourceHuangguoAI, SourceID: patch.SourceID, Title: "神瞳觉醒 第一季 第1集"}
+	fresh.ID, fresh.Source, fresh.SourceID = patch.ID, sourceHuangguoAI, patch.SourceID
+	chapter := Chapter{ID: providerChapterID(sourceHuangguoAI, patch.SourceID, "ep-1"), Source: sourceHuangguoAI, PageURL: "https://huangguoai.com/video/12/"}
+	if err := validateHuangguoWorkDetail(&Downloader{}, selected, fresh, []Chapter{chapter}); err != nil {
+		t.Fatal(err)
 	}
 }

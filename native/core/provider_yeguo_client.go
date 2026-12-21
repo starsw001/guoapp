@@ -29,8 +29,8 @@ import (
 )
 
 const (
-	yeguoBaseURL    = "https://analyze.buxefaex.cc"
-	yeguoTransitURL = "https://ygdj7.com"
+	yeguoBaseURL           = "https://yeguodj.com"
+	yeguoLatestFallbackURL = "https://ygdj37.com"
 )
 
 var (
@@ -42,6 +42,8 @@ var (
 	yeguoTransitWords     = regexp.MustCompile(`(?s)\bwords\s*=\s*["']([^"']+)["']\s*\.split\(["'],["']\)`)
 	yeguoTransitLiteral   = regexp.MustCompile(`https?://[a-z0-9-]+(?:\.[a-z0-9-]+)+/?`)
 	yeguoTransitHostLabel = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+	yeguoPublicationURL   = regexp.MustCompile(`(?i)https://(?:www\.)?ygdj[0-9]{1,4}\.com/?`)
+	yeguoPublicationHost  = regexp.MustCompile(`^(?:www\.)?ygdj[0-9]{1,4}\.com$`)
 )
 
 type yeguoAccess struct {
@@ -66,10 +68,12 @@ type yeguoAPIClient struct {
 	mu         sync.Mutex
 	access     *yeguoAccess
 	pending    *yeguoAccessCall
+	rejected   map[string]time.Time
 	httpOnce   sync.Once
 	httpClient *http.Client
 }
 
+// yeguoClient 取得椰果请求使用的客户端。
 func (d *Downloader) yeguoClient() *yeguoAPIClient {
 	d.yeguoOnce.Do(func() {
 		d.yeguo = &yeguoAPIClient{downloader: d, site: d.providerBaseURL(sourceYeguo)}
@@ -77,6 +81,7 @@ func (d *Downloader) yeguoClient() *yeguoAPIClient {
 	return d.yeguo
 }
 
+// siteURL 取得椰果 API 客户端使用的站点地址。
 func (client *yeguoAPIClient) siteURL() string {
 	client.mu.Lock()
 	defer client.mu.Unlock()
@@ -89,6 +94,7 @@ func (client *yeguoAPIClient) siteURL() string {
 	return yeguoBaseURL
 }
 
+// validYeguoSite 判断是否有效：椰果Site。
 func validYeguoSite(raw string) string {
 	address, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || !isProviderHTTPMediaURL(raw) || address.User != nil || address.RawQuery != "" || address.Fragment != "" || address.Host == "" {
@@ -105,17 +111,48 @@ func validYeguoSite(raw string) string {
 	return strings.TrimRight(address.String(), "/")
 }
 
+// isYeguoActiveSite 判断是否为椰果ActiveSite。
 func isYeguoActiveSite(raw string) bool {
 	address, err := url.Parse(raw)
 	if err != nil {
 		return false
 	}
 	host := strings.ToLower(address.Hostname())
-	return host == "analyze.buxefaex.cc" ||
+	return host == "yeguodj.com" || host == "www.yeguodj.com" ||
+		host == "analyze.buxefaex.cc" ||
 		strings.HasSuffix(host, ".buxefaex.cc") ||
-		strings.HasSuffix(host, ".fzchosdi.cc")
+		strings.HasSuffix(host, ".fzchosdi.cc") ||
+		strings.HasSuffix(host, ".fdeizvfw.cc")
 }
 
+func validYeguoPublication(raw string) string {
+	address, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || address.Scheme != "https" || address.User != nil || address.RawQuery != "" || address.Fragment != "" {
+		return ""
+	}
+	host := strings.ToLower(address.Hostname())
+	if !yeguoPublicationHost.MatchString(host) || strings.Trim(address.EscapedPath(), "/") != "" {
+		return ""
+	}
+	address.Path = ""
+	return strings.TrimRight(address.String(), "/")
+}
+
+func yeguoPublicationSites(body string) []string {
+	text := yeguoTransitDecodedText(body)
+	var sites []string
+	seen := map[string]bool{}
+	for _, candidate := range yeguoPublicationURL.FindAllString(text, 8) {
+		candidate = validYeguoPublication(candidate)
+		if candidate != "" && !seen[candidate] {
+			seen[candidate] = true
+			sites = append(sites, candidate)
+		}
+	}
+	return sites
+}
+
+// yeguoTransitDecodedText 解码椰果中转页中的文本载荷。
 func yeguoTransitDecodedText(body string) string {
 	var parts []string
 	parts = append(parts, body)
@@ -128,6 +165,7 @@ func yeguoTransitDecodedText(body string) string {
 	return strings.Join(parts, "\n")
 }
 
+// yeguoTransitSeedWords 取得中转配置中用作候选的地址文本。
 func yeguoTransitSeedWords(text string) []string {
 	var words []string
 	seen := map[string]bool{}
@@ -168,12 +206,13 @@ func yeguoTransitSeedWords(text string) []string {
 	return words
 }
 
+// yeguoTransitSites 从中转页数据中提取站点候选。
 func yeguoTransitSites(body string) []string {
 	text := yeguoTransitDecodedText(body)
 	var sites []string
 	seen := map[string]bool{}
 	add := func(site string) {
-		if site = validYeguoSite(site); site != "" && site != yeguoTransitURL && !seen[site] {
+		if site = validYeguoSite(site); site != "" && !seen[site] && len(sites) < 3 {
 			seen[site] = true
 			sites = append(sites, site)
 		}
@@ -181,7 +220,7 @@ func yeguoTransitSites(body string) []string {
 	for _, match := range yeguoTransitLiteral.FindAllString(text, 32) {
 		if parsed, err := url.Parse(match); err == nil {
 			host := strings.ToLower(parsed.Hostname())
-			if strings.HasSuffix(host, ".buxefaex.cc") || strings.HasSuffix(host, ".fzchosdi.cc") {
+			if strings.HasSuffix(host, ".buxefaex.cc") || strings.HasSuffix(host, ".fzchosdi.cc") || strings.HasSuffix(host, ".fdeizvfw.cc") {
 				add(match)
 			}
 		}
@@ -199,14 +238,83 @@ func yeguoTransitSites(body string) []string {
 	return sites
 }
 
+// discoverTransitSites 按既有配置发现中转页提供的站点候选。
 func (client *yeguoAPIClient) discoverTransitSites(ctx context.Context) []string {
-	body, err := client.downloader.fetchProviderText(context.WithValue(ctx, providerTextNoCacheKey{}, true), yeguoTransitURL+"/", yeguoTransitURL+"/")
-	if err != nil {
-		return nil
+	ctx = context.WithValue(ctx, providerTextNoCacheKey{}, true)
+	var publications []string
+	seenPublications := map[string]bool{}
+	addPublication := func(site string) {
+		if site = validYeguoPublication(site); site != "" && !seenPublications[site] {
+			seenPublications[site] = true
+			publications = append(publications, site)
+		}
 	}
-	return yeguoTransitSites(body)
+	var sites []string
+	seenSites := map[string]bool{}
+	addSites := func(candidates []string) {
+		for _, candidate := range candidates {
+			if !seenSites[candidate] && len(sites) < 3 {
+				seenSites[candidate] = true
+				sites = append(sites, candidate)
+			}
+		}
+	}
+	permanentCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	body, err := client.downloader.fetchProviderText(permanentCtx, yeguoBaseURL+"/", yeguoBaseURL+"/")
+	cancel()
+	if err == nil {
+		for _, site := range yeguoPublicationSites(body) {
+			addPublication(site)
+		}
+		addSites(yeguoTransitSites(body))
+	}
+	addPublication(yeguoLatestFallbackURL)
+	for _, publication := range publications {
+		if len(sites) >= 3 {
+			break
+		}
+		publicationCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		body, err := client.downloader.fetchProviderText(publicationCtx, publication+"/", publication+"/")
+		cancel()
+		if err == nil {
+			addSites(yeguoTransitSites(body))
+		}
+	}
+	return sites
 }
 
+func (client *yeguoAPIClient) rejectAccess(access *yeguoAccess) {
+	if access == nil {
+		return
+	}
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	if client.access == access {
+		client.access = nil
+	}
+	if access.site != "" {
+		if client.rejected == nil {
+			client.rejected = map[string]time.Time{}
+		}
+		client.rejected[access.site] = time.Now()
+	}
+}
+
+func (client *yeguoAPIClient) rejectedSites() map[string]bool {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	result := map[string]bool{}
+	for site, rejectedAt := range client.rejected {
+		if time.Since(rejectedAt) >= 0 && time.Since(rejectedAt) < 10*time.Minute {
+			result[site] = true
+		} else {
+			delete(client.rejected, site)
+		}
+	}
+	return result
+}
+
+// configuration 取得椰果 API 客户端使用的访问配置。
 func (client *yeguoAPIClient) configuration(ctx context.Context) (*yeguoAccess, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -244,6 +352,7 @@ func (client *yeguoAPIClient) configuration(ctx context.Context) (*yeguoAccess, 
 	return access, err
 }
 
+// requestClient 取得请求请求使用的客户端。
 func (client *yeguoAPIClient) requestClient() *http.Client {
 	client.httpOnce.Do(func() {
 		if client.downloader.client != nil && client.downloader.client.Transport != nil {
@@ -274,6 +383,7 @@ func (client *yeguoAPIClient) requestClient() *http.Client {
 	return client.httpClient
 }
 
+// do 处理椰果 API 客户端的 API 请求与响应。
 func (client *yeguoAPIClient) do(ctx context.Context, request *http.Request, timeout time.Duration) (*http.Response, error) {
 	release := func() {}
 	var err error
@@ -302,7 +412,8 @@ func (client *yeguoAPIClient) do(ctx context.Context, request *http.Request, tim
 	return response, nil
 }
 
-func yeguoAPIBase(document *html.Node, configured string) (string, error) {
+// yeguoAPIBase 取得页面或配置声明的 API 基础地址。
+func yeguoAPIBase(document *html.Node, configured, pageURL string) (string, error) {
 	base := strings.TrimRight(configured, "/")
 	if base == "" {
 		for _, node := range providerHTMLNodes(document, func(node *html.Node) bool {
@@ -330,6 +441,15 @@ func yeguoAPIBase(document *html.Node, configured string) (string, error) {
 			}
 		}
 	}
+	if base == "" && validYeguoSite(pageURL) != "" {
+		if page, err := url.Parse(pageURL); err == nil {
+			page.Path = "/api.php"
+			page.RawPath = ""
+			page.RawQuery = ""
+			page.Fragment = ""
+			base = page.String()
+		}
+	}
 	address, err := url.Parse(base)
 	if err != nil || !isProviderHTTPMediaURL(base) || address.User != nil || address.RawQuery != "" || address.Fragment != "" {
 		return "", errors.New("野果页面未提供有效的接口入口")
@@ -337,6 +457,7 @@ func yeguoAPIBase(document *html.Node, configured string) (string, error) {
 	return strings.TrimRight(base, "/"), nil
 }
 
+// yeguoScriptURL 规整页面脚本资源的地址。
 func yeguoScriptURL(base, reference string) string {
 	page, err := url.Parse(base)
 	if err != nil {
@@ -355,6 +476,7 @@ func yeguoScriptURL(base, reference string) string {
 	return address.String()
 }
 
+// yeguoPublicBytes 构造公开椰果字节。
 func yeguoPublicBytes(value string) []byte {
 	if !strings.Contains(value, "_") {
 		return []byte(value)
@@ -370,6 +492,7 @@ func yeguoPublicBytes(value string) []byte {
 	return decoded
 }
 
+// parseYeguoPublicConfiguration 解析椰果公共配置。
 func parseYeguoPublicConfiguration(script string) *yeguoAccess {
 	fields := map[string]string{}
 	for _, match := range yeguoPublicField.FindAllStringSubmatch(script, 32) {
@@ -387,43 +510,46 @@ func parseYeguoPublicConfiguration(script string) *yeguoAccess {
 	return access
 }
 
+// discoverConfiguration 发现配置。
 func (client *yeguoAPIClient) discoverConfiguration(ctx context.Context) (*yeguoAccess, error) {
-	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
+	rejected := client.rejectedSites()
 	seen := map[string]bool{}
 	var sites []string
 	add := func(site string) {
-		if site = validYeguoSite(site); site != "" && isYeguoActiveSite(site) && !seen[site] {
+		if site = validYeguoSite(site); site != "" && isYeguoActiveSite(site) && !seen[site] && !rejected[site] {
 			seen[site] = true
 			sites = append(sites, site)
 		}
 	}
+	if configured := validYeguoSite(client.site); configured != "" && configured != yeguoBaseURL {
+		add(configured)
+	}
+	for _, site := range client.discoverTransitSites(ctx) {
+		add(site)
+	}
 	add(client.site)
 	add(yeguoBaseURL)
 	var lastErr error
-	for index := 0; index < len(sites); index++ {
-		site := sites[index]
+	for _, site := range sites {
 		access, err := client.discoverConfigurationAt(ctx, site)
 		if err == nil {
 			return access, nil
 		}
 		lastErr = err
-		if index == 0 {
-			for _, site := range client.discoverTransitSites(ctx) {
-				add(site)
-			}
-		}
 	}
 	return nil, errors.Join(errors.New("野果线路暂不可用，请稍后重试"), lastErr)
 }
 
+// discoverConfigurationAt 发现配置指定地址。
 func (client *yeguoAPIClient) discoverConfigurationAt(ctx context.Context, site string) (*yeguoAccess, error) {
 	d := client.downloader
 	document, pageURL, err := d.fetchProviderPage(ctx, site+"/", site+"/", "")
 	if err != nil {
 		return nil, err
 	}
-	apiBase, err := yeguoAPIBase(document, d.cfg.YeguoAPIURL)
+	apiBase, err := yeguoAPIBase(document, d.cfg.YeguoAPIURL, pageURL)
 	if err != nil {
 		return nil, err
 	}
@@ -483,6 +609,7 @@ func (client *yeguoAPIClient) discoverConfigurationAt(ctx context.Context, site 
 	return nil, errors.Join(errors.New("野果接口配置已变化，暂时无法解码，请稍后重试"), lastErr)
 }
 
+// decodeYeguoJSONObject 解码椰果JSONObject。
 func decodeYeguoJSONObject(body []byte) (map[string]any, error) {
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()
@@ -493,6 +620,7 @@ func decodeYeguoJSONObject(body []byte) (map[string]any, error) {
 	return value, nil
 }
 
+// yeguoResponseSignature 提取接口响应使用的签名字段。
 func yeguoResponseSignature(value map[string]any, key []byte) (string, error) {
 	var fields []string
 	for name, field := range value {
@@ -524,6 +652,7 @@ func yeguoResponseSignature(value map[string]any, key []byte) (string, error) {
 	return hex.EncodeToString(signature[:]), nil
 }
 
+// decodeYeguoResponse 解码椰果响应。
 func decodeYeguoResponse(body []byte, access *yeguoAccess) (map[string]any, error) {
 	envelope, err := decodeYeguoJSONObject(body)
 	if err != nil {
@@ -558,11 +687,13 @@ func decodeYeguoResponse(body []byte, access *yeguoAccess) (map[string]any, erro
 	return envelope, nil
 }
 
+// call 处理椰果 API 客户端的 API 请求与响应。
 func (client *yeguoAPIClient) call(ctx context.Context, route string, parameters url.Values) (map[string]any, error) {
-	for attempt := 0; attempt < 2; attempt++ {
+	var lastErr error
+	for attempt := 0; attempt < 4; attempt++ {
 		access, err := client.configuration(ctx)
 		if err != nil {
-			return nil, err
+			return nil, errors.Join(lastErr, err)
 		}
 		values := url.Values{"bundleId": {"com.pwa.mater"}, "version": {"1.3.2"}, "oauth_type": {"web"},
 			"language": {"zh"}, "via": {"pwa"}, "oauth_id": {access.identifier}, "trace_id": {access.identifier}, "token": {""}}
@@ -598,23 +729,38 @@ func (client *yeguoAPIClient) call(ctx context.Context, route string, parameters
 		}
 		response, err := client.do(ctx, request, timeout)
 		if err != nil {
-			return nil, err
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			var backoff *requestBackoff
+			if errors.As(err, &backoff) {
+				return nil, err
+			}
+			lastErr = err
+			client.rejectAccess(access)
+			continue
 		}
 		body, readErr := io.ReadAll(io.LimitReader(response.Body, (8<<20)+1))
 		response.Body.Close()
 		if response.StatusCode < 200 || response.StatusCode >= 300 || catalogResponseBlockReason(response, body) != "" {
-			return nil, client.downloader.catalogResponseError(request, response, body)
+			err = client.downloader.catalogResponseError(request, response, body)
+			var backoff *requestBackoff
+			if errors.As(err, &backoff) {
+				return nil, err
+			}
+			lastErr = err
+			client.rejectAccess(access)
+			continue
 		}
 		if readErr != nil || len(body) > 8<<20 {
-			return nil, errors.New("野果接口数据过大或读取失败")
+			lastErr = errors.New("野果接口数据过大或读取失败")
+			client.rejectAccess(access)
+			continue
 		}
 		payload, err := decodeYeguoResponse(body, access)
-		if errors.Is(err, errYeguoDecode) && attempt == 0 {
-			client.mu.Lock()
-			if client.access == access {
-				client.access = nil
-			}
-			client.mu.Unlock()
+		if errors.Is(err, errYeguoDecode) {
+			lastErr = err
+			client.rejectAccess(access)
 			continue
 		}
 		if err != nil {
@@ -632,5 +778,5 @@ func (client *yeguoAPIClient) call(ctx context.Context, route string, parameters
 		}
 		return data, nil
 	}
-	return nil, errYeguoDecode
+	return nil, errors.Join(errors.New("野果当前可用站点均未完成请求，请稍后重试"), lastErr)
 }

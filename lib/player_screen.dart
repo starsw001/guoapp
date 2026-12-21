@@ -1,3 +1,4 @@
+import 'update_activity.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -5,26 +6,35 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'app_layout.dart';
 import 'app_orientation.dart';
 import 'app_theme.dart';
 import 'core_bridge.dart';
+import 'sorani_login_screen.dart';
+import 'cache_settings.dart';
 import 'diary_service.dart';
 import 'luna_exo_player.dart';
 import 'danmaku_controller.dart';
 import 'danmaku_overlay.dart';
 import 'download_picker.dart';
+import 'download_notice.dart';
 import 'downloads_screen.dart';
 import 'follow_state.dart';
 import 'local_store.dart';
 import 'models.dart';
+import 'player_runtime_options.dart';
+import 'player_shutdown.dart';
 import 'playback_loader.dart';
 import 'playback_preloader.dart';
 import 'playback_recovery.dart';
+import 'playback_routes_bar.dart';
+import 'playback_routes_header.dart';
 import 'playback_preferences.dart';
 import 'player_controls.dart';
 import 'player_interactions.dart';
@@ -51,6 +61,7 @@ class PlayerScreen extends StatefulWidget {
     this.playerFactory,
     this.videoBuilder,
     this.handoff,
+    this.siteSelector,
   });
   final DramaDetail detail;
   final int initialIndex;
@@ -61,6 +72,7 @@ class PlayerScreen extends StatefulWidget {
   final AppRepository repository;
   final LocalStore store;
   final LanIncomingPlayback? handoff;
+  final Widget? siteSelector;
   @visibleForTesting
   final Player Function()? playerFactory;
   @visibleForTesting
@@ -72,6 +84,7 @@ class PlayerScreen extends StatefulWidget {
 class _PlayerScreenState extends State<PlayerScreen>
     with WidgetsBindingObserver {
   late final Player _player;
+  late final int _playerCacheLimitMiB = CacheRuntime.limits.value('playerMiB');
   late final VideoController? _video;
   late final VideoEnhancementController _enhancement;
   late final PlaybackLoader _loader;
@@ -96,6 +109,9 @@ class _PlayerScreenState extends State<PlayerScreen>
   Timer? _errorTimer;
   Timer? _pictureInPictureExitTimer;
   Future<void> _operations = Future<void>.value();
+  late DramaDetail _detail;
+  late final DramaDetail _localDetail;
+  DramaDetail? _onlineDetail;
   late int _index;
   late final int _profileEpoch;
   int _openedIndex = -1;
@@ -103,7 +119,10 @@ class _PlayerScreenState extends State<PlayerScreen>
   int _requestedQuality = 0;
   bool _loading = true;
   bool _forceOnline = false;
+  bool _forceLocal = false;
+  bool _hasLocalVideo = false;
   bool _localFailure = false;
+  bool _loadingOnlineEpisodes = false;
   bool _fullscreen = false;
   bool _automaticFullscreenSuppressed = false;
   bool _panelOpen = false;
@@ -126,9 +145,14 @@ class _PlayerScreenState extends State<PlayerScreen>
   String? _error;
   String? _saveWarning;
   PlaybackPlan? _plan;
+  final Map<int, PlaybackRouteStatus> _routeChecks = {};
+  int _manualDownloadRoute = 0;
   double _speed = 1;
   double _aspectRatio = 9 / 16;
   double _resumePosition = 0;
+  List<SubtitleTrack> _subtitleTracks = const [];
+  double _subtitleDelay = 0;
+  int _subtitleFontSize = 55;
   bool _rotating = false;
   bool _television = false;
   AppOrientationController? _orientationController;
@@ -158,6 +182,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       ? '自动'
       : '${_requestedQuality}P';
   String get _session => _plan?.session ?? '';
+  bool get _localOnly => widget.localOnly || _forceLocal;
   double get _currentPosition =>
       _openedIndex == _index && _player.state.position.inMilliseconds > 0
       ? _player.state.position.inMilliseconds / 1000
@@ -166,8 +191,12 @@ class _PlayerScreenState extends State<PlayerScreen>
   @override
   void initState() {
     super.initState();
+    UpdateActivity.enterPlayer();
     WidgetsBinding.instance.addObserver(this);
+    _detail = widget.detail;
+    _localDetail = widget.detail;
     _index = widget.initialIndex;
+    if (widget.localOnly) _loadingMessage = '正在读取本地视频';
     _profileEpoch = widget.handoff?.profileEpoch ?? widget.store.profileEpoch;
     final preferences = widget.store.playbackPreferences;
     _speed = preferences.speed;
@@ -180,17 +209,32 @@ class _PlayerScreenState extends State<PlayerScreen>
     _danmaku = DanmakuController(widget.repository)
       ..setEnabled(_danmakuEnabled);
     widget.store.addListener(_accessChanged);
+    final androidNativePlayback =
+        Platform.isAndroid && _detail.drama.source == 'hongguo';
     _player =
         widget.playerFactory?.call() ??
-        (Platform.isAndroid
+        (Platform.isAndroid && !androidNativePlayback
             ? LunaExoPlayer()
             : Player(
-                configuration: const PlayerConfiguration(
-                  bufferSize: 32 * 1024 * 1024,
+                configuration: PlayerConfiguration(
+                  bufferSize: _playerCacheLimitMiB * 1024 * 1024,
                   logLevel: MPVLogLevel.error,
                 ),
               ));
-    _video = widget.videoBuilder == null && !Platform.isAndroid
+    if (androidNativePlayback) {
+      DiaryService.add('[Play] Android 红果启用 CENC 原生解密播放后端');
+    }
+    final cachePlayer = _player.platform;
+    if (cachePlayer is NativePlayer) {
+      CacheRuntime.registerPlayer(
+        this,
+        _playerCacheLimitMiB,
+        () => CacheRuntime.readPlayerBytes(
+          (name) => cachePlayer.getProperty(name),
+        ),
+      );
+    }
+    _video = widget.videoBuilder == null && _player is! LunaExoPlayer
         ? VideoController(
             _player,
             configuration: VideoControllerConfiguration(
@@ -202,8 +246,8 @@ class _PlayerScreenState extends State<PlayerScreen>
       player: _player,
       video: _video,
       preferences: preferences.enhancement,
-      category: widget.detail.drama.category,
-      tags: widget.detail.drama.tags,
+      category: _detail.drama.category,
+      tags: _detail.drama.tags,
     );
     _interactions = PlayerInteractions(
       player: _player,
@@ -221,9 +265,9 @@ class _PlayerScreenState extends State<PlayerScreen>
       onEpisode: (direction) {
         final next = _index + direction;
         if (next < 0) return '已经是第一集';
-        if (next >= widget.detail.episodes.length) return '已经是最后一集';
+        if (next >= _detail.episodes.length) return '已经是最后一集';
         unawaited(_play(next));
-        return '第 ${widget.detail.episodes[next].number} 集';
+        return '第 ${_detail.episodes[next].number} 集';
       },
     );
     _playerFocus.addListener(() {
@@ -252,7 +296,7 @@ class _PlayerScreenState extends State<PlayerScreen>
           } else if (_autoAdvance &&
               _foreground &&
               !_panelOpen &&
-              _index + 1 < widget.detail.episodes.length) {
+              _index + 1 < _detail.episodes.length) {
             _play(_index + 1, showControlsOnReady: false);
           } else {
             _playIntent = false;
@@ -271,6 +315,19 @@ class _PlayerScreenState extends State<PlayerScreen>
         _syncDanmaku();
         _syncPreload();
         _acknowledgeHandoff();
+      }),
+    );
+    _subscriptions.add(
+      _player.stream.tracks.listen((tracks) {
+        if (_closed || !mounted) return;
+        final subtitles = List<SubtitleTrack>.of(
+          tracks.subtitle,
+          growable: false,
+        );
+        if (subtitles.length != _subtitleTracks.length ||
+            !identical(subtitles, _subtitleTracks)) {
+          setState(() => _subtitleTracks = subtitles);
+        }
       }),
     );
     for (final stream in [
@@ -328,21 +385,27 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (_profileEpoch != widget.store.profileEpoch ||
         handoff?.cancelled == true) {
       handoff?.fail('接收用户已变更，推送已取消');
-      if (handoff != null)
+      if (handoff != null) {
         unawaited(widget.repository.release(handoff.plan.session));
+      }
       _loading = false;
       _error = '播放接收已取消';
     } else {
-      _play(
-        _index,
-        position: widget.initialPosition,
-        handoffPlan: handoff?.plan,
-      );
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _closed) return;
+        unawaited(
+          _play(
+            _index,
+            position: widget.initialPosition,
+            handoffPlan: handoff?.plan,
+          ),
+        );
+      });
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && !_closed) {
+      if (mounted && !_closed && !widget.localOnly) {
         widget.repository.catalogUpdates.publish(
-          widget.repository.catalogUpdates.current(widget.detail.drama),
+          widget.repository.catalogUpdates.current(_detail.drama),
           retryCover: true,
         );
       }
@@ -551,10 +614,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       LanPlaybackHost(
         identity: _lanIdentity,
         title:
-            widget.detail.drama.title +
-            ' · 第 ' +
-            widget.detail.episodes[_index].number.toString() +
-            ' 集',
+            '${_detail.drama.title} · 第 ${_detail.episodes[_index].number} 集',
         stop: _stopForLan,
       ),
     );
@@ -571,8 +631,9 @@ class _PlayerScreenState extends State<PlayerScreen>
         _error != null ||
         _openedIndex != _index ||
         _index != widget.initialIndex ||
-        widget.store.profileEpoch != _profileEpoch)
+        widget.store.profileEpoch != _profileEpoch) {
       return;
+    }
     final state = _player.state;
     final position = state.position.inMilliseconds / 1000;
     final duration = state.duration.inMilliseconds / 1000;
@@ -584,8 +645,9 @@ class _PlayerScreenState extends State<PlayerScreen>
         state.buffering ||
         (state.width ?? 0) <= 0 ||
         position < handoff.position - .5 ||
-        position > handoff.position + 20)
+        position > handoff.position + 20) {
       return;
+    }
     _lanFirstPosition ??= position;
     if (position >= _lanFirstPosition! + .15) handoff.acknowledge(position);
   }
@@ -595,8 +657,9 @@ class _PlayerScreenState extends State<PlayerScreen>
     await _serialize(() async {
       if (_closed ||
           generation != _generation ||
-          widget.store.profileEpoch != _profileEpoch)
+          widget.store.profileEpoch != _profileEpoch) {
         return;
+      }
       _playIntent = false;
       _interactions.cancel();
       _enhancement.suspend();
@@ -613,8 +676,9 @@ class _PlayerScreenState extends State<PlayerScreen>
         _closed ||
         _loading ||
         _error != null ||
-        widget.mediaId != null)
+        widget.mediaId != null) {
       return;
+    }
     final generation = _generation;
     final index = _index;
     bool current() =>
@@ -630,9 +694,9 @@ class _PlayerScreenState extends State<PlayerScreen>
         context,
         link,
         snapshot: () => LanPlaybackIntent(
-          drama: widget.detail.drama,
-          episodeID: widget.detail.episodes[index].id,
-          episode: widget.detail.episodes[index].number,
+          drama: _detail.drama,
+          episodeID: _detail.episodes[index].id,
+          episode: _detail.episodes[index].number,
           position: _currentPosition,
         ),
         stillCurrent: current,
@@ -657,14 +721,14 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (_closed) return;
     if (!_preloadEnabled ||
         !_foreground ||
-        widget.localOnly ||
+        _localOnly ||
         _plan?.local == true ||
         _loading ||
         _error != null ||
         _openedIndex != _index ||
         widget.store.profileEpoch != _profileEpoch ||
         widget.store.locked ||
-        _index + 1 >= widget.detail.episodes.length) {
+        _index + 1 >= _detail.episodes.length) {
       _preloader.clear();
       return;
     }
@@ -682,8 +746,8 @@ class _PlayerScreenState extends State<PlayerScreen>
       return;
     }
     _preloader.prepare(
-      widget.detail.drama,
-      widget.detail.episodes[_index + 1],
+      _detail.drama,
+      _detail.episodes[_index + 1],
       quality: _requestedQuality,
     );
   }
@@ -791,7 +855,12 @@ class _PlayerScreenState extends State<PlayerScreen>
     final position = _currentPosition;
     final action = current.local
         ? PlaybackRecoveryAction.stop
-        : _recovery.next(current);
+        : _recovery.next(
+            current,
+            allowRefresh:
+                _detail.drama.source != 'hongguo' && current.routes.isEmpty,
+            allCandidates: current.routes.isNotEmpty,
+          );
     if (action == PlaybackRecoveryAction.stop) {
       _resumePosition = position;
       final ticket = _generation;
@@ -805,7 +874,7 @@ class _PlayerScreenState extends State<PlayerScreen>
             _openedIndex = -1;
             await _player.stop();
           } finally {
-            await widget.repository.release(current.session);
+            if (current.local) await widget.repository.release(current.session);
           }
         });
       } catch (_) {}
@@ -853,14 +922,14 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
     final store = widget.store;
     final progressKey =
-        '${widget.mediaId ?? widget.detail.drama.id}:$_openedIndex:$position:$duration';
+        '${widget.mediaId ?? _detail.drama.id}:$_openedIndex:$position:$duration';
     if (_savedProgressKey == progressKey && _saveWarning == null) {
       if (flush && widget.mediaId == null) LanController.current?.flush();
       return;
     }
     final entry = WatchEntry(
-      drama: widget.repository.catalogUpdates.current(widget.detail.drama),
-      episode: widget.detail.episodes[_openedIndex].number,
+      drama: widget.repository.catalogUpdates.current(_detail.drama),
+      episode: _detail.episodes[_openedIndex].number,
       position: position,
       duration: duration,
       updatedAt: DateTime.now(),
@@ -895,6 +964,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     int index, {
     double position = 0,
     PlaybackRecoveryAction? recoveryAction,
+    int? routeIndex,
     bool playWhenReady = true,
     PlaybackPlan? handoffPlan,
     bool showControlsOnReady = true,
@@ -902,7 +972,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (_closed ||
         widget.store.profileEpoch != _profileEpoch ||
         index < 0 ||
-        index >= widget.detail.episodes.length) {
+        index >= _detail.episodes.length) {
       return;
     }
     _interactions.cancel();
@@ -912,13 +982,31 @@ class _PlayerScreenState extends State<PlayerScreen>
       _handoffOwned = false;
       widget.handoff?.fail('接收端已更换播放内容');
     }
-    if (index != _index) _forceOnline = false;
+    if (index != _index) {
+      final keepExpandedOnline =
+          _forceOnline &&
+          _onlineDetail != null &&
+          identical(_detail, _onlineDetail);
+      if (!keepExpandedOnline) _forceOnline = false;
+      _forceLocal = false;
+      _hasLocalVideo = keepExpandedOnline
+          ? _episodeIndexIn(_localDetail, _detail.episodes[index]) >= 0
+          : false;
+    }
+    if (routeIndex == null &&
+        recoveryAction != PlaybackRecoveryAction.alternative) {
+      _routeChecks.clear();
+      _manualDownloadRoute = 0;
+    }
     final warmed =
         handoffPlan ??
-        (recoveryAction == null && _preloadEnabled && !widget.localOnly
+        (routeIndex == null &&
+                recoveryAction == null &&
+                _preloadEnabled &&
+                !_localOnly
             ? _preloader.take(
-                widget.detail.drama,
-                widget.detail.episodes[index],
+                _detail.drama,
+                _detail.episodes[index],
                 quality: _requestedQuality,
                 online: _forceOnline,
               )
@@ -946,7 +1034,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       _loadingMessage = switch (recoveryAction) {
         PlaybackRecoveryAction.alternative => '正在切换备用线路',
         PlaybackRecoveryAction.refresh => '正在重新获取播放地址',
-        _ => '正在准备播放',
+        _ => _localOnly && !_forceOnline ? '正在读取本地视频' : '正在准备播放',
       };
     });
     LanController.current?.detachPlayback(_lanIdentity);
@@ -967,7 +1055,8 @@ class _PlayerScreenState extends State<PlayerScreen>
         await _player.stop();
         final previous = _plan;
         _plan = null;
-        if (recoveryAction == PlaybackRecoveryAction.alternative) {
+        if (routeIndex != null ||
+            recoveryAction == PlaybackRecoveryAction.alternative) {
           retained = previous;
         } else if (previous != null) {
           await widget.repository.release(previous.session);
@@ -976,16 +1065,28 @@ class _PlayerScreenState extends State<PlayerScreen>
       if (_closed || ticket != _generation) {
         return;
       }
+      final requestedEpisode = _detail.episodes[index].number;
+      DiaryService.add(
+        '[Play] 请求播放: 剧=${_detail.drama.title}, 站源=${_detail.drama.source}, '
+        '第$requestedEpisode集, 模式=${_forceOnline
+            ? '手动联网'
+            : _localOnly
+            ? '仅本地'
+            : '本地优先'}',
+      );
       prepared = retained != null
-          ? await _loader.fallback(retained!)
-          : warmed != null
-          ? await _loader.use(warmed)
+          ? routeIndex != null
+                ? await _loader.selectRoute(retained!, routeIndex)
+                : await _loader.fallback(retained!)
+          : handoffPlan != null
+          ? await _loader.use(handoffPlan)
           : await _loader.load(
-              widget.detail.drama,
-              widget.detail.episodes[index],
+              _detail.drama,
+              _detail.episodes[index],
               quality: _requestedQuality,
-              localOnly: widget.localOnly,
+              localOnly: _localOnly,
               online: _forceOnline,
+              prepared: warmed,
             );
       if (prepared == null) {
         return;
@@ -1001,33 +1102,90 @@ class _PlayerScreenState extends State<PlayerScreen>
         }
         final platform = _player.platform;
         if (platform is NativePlayer) {
+          await configurePortablePlaybackCache(
+            (name, value) => setPlaybackProperty(platform.command, name, value),
+            totalMiB: _playerCacheLimitMiB,
+          );
           if (Platform.isAndroid) {
             if (_television) {
-              await platform.setProperty('hwdec', 'mediacodec');
-              await platform.setProperty('hwdec-codecs', 'all');
-              await platform.setProperty('opengl-pbo', 'yes');
-              await platform.setProperty('video-latency-hacks', 'yes');
-              await platform.setProperty('scale', 'bilinear');
-              await platform.setProperty('cscale', 'bilinear');
-              await platform.setProperty('dscale', 'bilinear');
-              await platform.setProperty('correct-downscaling', 'no');
-              await platform.setProperty('vd-lavc-skiploopfilter', 'all');
-              await platform.setProperty('vd-lavc-skipidct', 'all');
-              await platform.setProperty('vd-lavc-threads', '2');
-              await platform.setProperty('demuxer-max-bytes', '${4 * 1024 * 1024}');
-              await platform.setProperty('demuxer-max-back-bytes', '${1 * 1024 * 1024}');
-              await platform.setProperty('demuxer-readahead-secs', '5');
+              await setPlaybackProperty(
+                platform.command,
+                'hwdec',
+                'mediacodec',
+              );
+              await setPlaybackProperty(
+                platform.command,
+                'hwdec-codecs',
+                'all',
+              );
+              await setPlaybackProperty(platform.command, 'opengl-pbo', 'yes');
+              await setPlaybackProperty(
+                platform.command,
+                'video-latency-hacks',
+                'yes',
+              );
+              await setPlaybackProperty(platform.command, 'scale', 'bilinear');
+              await setPlaybackProperty(platform.command, 'cscale', 'bilinear');
+              await setPlaybackProperty(platform.command, 'dscale', 'bilinear');
+              await setPlaybackProperty(
+                platform.command,
+                'correct-downscaling',
+                'no',
+              );
+              await setPlaybackProperty(
+                platform.command,
+                'vd-lavc-skiploopfilter',
+                'all',
+              );
+              await setPlaybackProperty(
+                platform.command,
+                'vd-lavc-skipidct',
+                'all',
+              );
+              await setPlaybackProperty(
+                platform.command,
+                'vd-lavc-threads',
+                '2',
+              );
+              await setPlaybackProperty(
+                platform.command,
+                'demuxer-max-bytes',
+                '${4 * 1024 * 1024}',
+              );
+              await setPlaybackProperty(
+                platform.command,
+                'demuxer-max-back-bytes',
+                '${1 * 1024 * 1024}',
+              );
+              await setPlaybackProperty(
+                platform.command,
+                'demuxer-readahead-secs',
+                '5',
+              );
             } else {
-              await platform.setProperty('hwdec', 'auto-safe');
-              await platform.setProperty('hwdec-codecs', 'all');
-              await platform.setProperty('vd-lavc-skiploopfilter', 'nonkey');
-              await platform.setProperty('vd-lavc-threads', '4');
+              await setPlaybackProperty(platform.command, 'hwdec', 'auto-safe');
+              await setPlaybackProperty(
+                platform.command,
+                'hwdec-codecs',
+                'all',
+              );
+              await setPlaybackProperty(
+                platform.command,
+                'vd-lavc-skiploopfilter',
+                'nonkey',
+              );
+              await setPlaybackProperty(
+                platform.command,
+                'vd-lavc-threads',
+                '4',
+              );
             }
-            await platform.setProperty('vd-lavc-fast', 'yes');
-            await platform.setProperty('video-sync', 'audio');
-            await platform.setProperty('framedrop', 'vo');
+            await setPlaybackProperty(platform.command, 'vd-lavc-fast', 'yes');
+            await setPlaybackProperty(platform.command, 'video-sync', 'audio');
+            await setPlaybackProperty(platform.command, 'framedrop', 'vo');
           }
-          await platform.setProperty(
+          await setPlaybackProperty(
+            platform.command,
             'demuxer-lavf-o',
             [
               'seg_max_retry=3',
@@ -1040,12 +1198,18 @@ class _PlayerScreenState extends State<PlayerScreen>
                 'decryption_key=${plan.decryptionKey}',
             ].join(','),
           );
-          await platform.setProperty('network-timeout', '20');
+          await setPlaybackProperty(platform.command, 'network-timeout', '20');
         }
         _plan = plan;
+        if (plan.local) _hasLocalVideo = true;
+        unawaited(_checkRoutes(plan, ticket));
         installed = true;
         _acceptErrors = true;
-        DiaryService.add('[Play] 调用 _player.open: url=${plan.url}, headers=${plan.headers.keys.toList()}');
+        DiaryService.add(
+          '[Play] 调用 _player.open: 剧=${_detail.drama.title}, '
+          '第${_detail.episodes[index].number}集, 来源=${plan.local ? '本地文件' : '在线线路'}, '
+          'url=${plan.url}, headers=${plan.headers.keys.toList()}',
+        );
         await _player.open(
           Media(
             plan.url,
@@ -1056,6 +1220,7 @@ class _PlayerScreenState extends State<PlayerScreen>
           ),
           play: _foreground && _playIntent,
         );
+        await _reapplySubtitleStyle();
         if (_closed || ticket != _generation) {
           return;
         }
@@ -1075,7 +1240,15 @@ class _PlayerScreenState extends State<PlayerScreen>
         }
       });
     } catch (error) {
-      DiaryService.add('[Play] 捕获播放流程错误: $error');
+      DiaryService.add(
+        '[Play] 捕获播放流程错误: 剧=${_detail.drama.title}, '
+        '站源=${_detail.drama.source}, 第${_detail.episodes[index].number}集, '
+        '模式=${_forceOnline
+            ? '手动联网'
+            : _localOnly
+            ? '仅本地'
+            : '本地优先'}: $error',
+      );
       if (!_closed && mounted && ticket == _generation) {
         if (prepared != null && identical(_plan, prepared)) {
           _acceptErrors = true;
@@ -1089,7 +1262,7 @@ class _PlayerScreenState extends State<PlayerScreen>
               _loading = false;
               _localFailure =
                   (error is AppFailure && error.code == 'local_media') ||
-                  (widget.localOnly && !_forceOnline);
+                  (_localOnly && !_forceOnline);
               _error = error is AppFailure ? error.message : '无法播放这一集，请重试或换一集。';
               widget.handoff?.fail(_error!);
             });
@@ -1108,9 +1281,178 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
   }
 
+  Future<void> _checkRoutes(PlaybackPlan plan, int ticket) async {
+    final order = [...plan.routes]
+      ..sort(
+        (a, b) => (a.index == plan.routeIndex ? -1 : a.index).compareTo(
+          b.index == plan.routeIndex ? -1 : b.index,
+        ),
+      );
+    for (final route in order) {
+      if (!mounted || _closed || ticket != _generation) return;
+      setState(
+        () => _routeChecks[route.index] = PlaybackRouteStatus(
+          index: route.index,
+          quality: route.quality,
+          status: 'checking',
+        ),
+      );
+      try {
+        final result = await widget.repository.checkPlaybackRoute(
+          plan,
+          route.index,
+        );
+        if (!mounted || _closed || ticket != _generation) return;
+        setState(() => _routeChecks[route.index] = result);
+        if (result.stop) break;
+      } catch (_) {
+        if (!mounted || _closed || ticket != _generation) return;
+        setState(
+          () => _routeChecks[route.index] = PlaybackRouteStatus(
+            index: route.index,
+            quality: route.quality,
+            status: 'failed',
+            message: '检测失败或会话已失效',
+          ),
+        );
+        break;
+      }
+    }
+  }
+
+  Future<void> _selectRoute(int index) async {
+    final plan = _plan;
+    if (_closed ||
+        _loading ||
+        plan == null ||
+        plan.local ||
+        index < 0 ||
+        index >= plan.routeCount) {
+      return;
+    }
+    _manualDownloadRoute = index + 1;
+    if (index == plan.routeIndex && _error == null) {
+      setState(() {});
+      return;
+    }
+    await _play(
+      _index,
+      routeIndex: index,
+      position: _currentPosition,
+      playWhenReady: _error != null || _playIntent,
+    );
+  }
+
+  int _episodeIndexIn(DramaDetail detail, Episode episode) {
+    var index = episode.id.isEmpty
+        ? -1
+        : detail.episodes.indexWhere((candidate) => candidate.id == episode.id);
+    if (index < 0) {
+      index = detail.episodes.indexWhere(
+        (candidate) => candidate.number == episode.number,
+      );
+    }
+    return index;
+  }
+
+  Future<(DramaDetail, int)> _onlineEpisodes(Episode current) async {
+    var detail = _onlineDetail;
+    String? warning;
+    if (detail == null && widget.localOnly) {
+      setState(() => _loadingOnlineEpisodes = true);
+      try {
+        final candidate = await widget.repository.detail(_localDetail.drama);
+        final index = _episodeIndexIn(candidate, current);
+        if (candidate.drama.siteIdentity == _localDetail.drama.siteIdentity &&
+            candidate.episodes.isNotEmpty &&
+            index >= 0) {
+          detail = candidate;
+          _onlineDetail = candidate;
+        } else {
+          warning = '完整选集与当前作品或分集不一致，继续使用当前选集列表。';
+        }
+      } catch (_) {
+        warning = '完整选集读取失败，继续使用当前选集列表。';
+      } finally {
+        if (mounted && !_closed) {
+          setState(() => _loadingOnlineEpisodes = false);
+        }
+      }
+    }
+    detail ??= _detail;
+    final index = _episodeIndexIn(detail, current);
+    if (warning != null && mounted && !_closed) _notice(warning);
+    return (detail, index < 0 ? _index : index);
+  }
+
+  bool get _canSwitchLocal =>
+      _forceOnline &&
+      _hasLocalVideo &&
+      widget.mediaId == null &&
+      _index >= 0 &&
+      _index < _detail.episodes.length &&
+      _episodeIndexIn(_localDetail, _detail.episodes[_index]) >= 0;
+
+  bool get _showRouteBar =>
+      _plan?.local == true ||
+      (_plan?.routes.isNotEmpty ?? false) ||
+      _canSwitchLocal;
+
+  PlaybackRoutesBar _routeBar() => PlaybackRoutesBar(
+    local: _plan?.local == true,
+    onSwitchOnline: widget.allowOnlineFallback && widget.mediaId == null
+        ? _switchOnline
+        : null,
+    onSwitchLocal: _canSwitchLocal ? _switchLocal : null,
+    routes: [
+      for (final route in _plan?.routes ?? <PlaybackRouteStatus>[])
+        _routeChecks[route.index] ?? route,
+    ],
+    selected: _plan?.routeIndex ?? 0,
+    busy: _loading || _loadingOnlineEpisodes,
+    routesBlocked: _routeChecks.values.any((route) => route.stop),
+    onSelected: _selectRoute,
+  );
+
   Future<void> _switchOnline() async {
-    _forceOnline = true;
-    await _retry();
+    if (!mounted ||
+        _closed ||
+        _loading ||
+        _loadingOnlineEpisodes ||
+        !widget.allowOnlineFallback ||
+        widget.mediaId != null) {
+      return;
+    }
+    final current = _detail.episodes[_index];
+    final online = await _onlineEpisodes(current);
+    if (!mounted || _closed) return;
+    final position = _currentPosition;
+    setState(() {
+      _detail = online.$1;
+      _index = online.$2;
+      if (_openedIndex >= 0) _openedIndex = online.$2;
+      _mobileTab = 0;
+      _forceOnline = true;
+      _forceLocal = false;
+    });
+    await _play(online.$2, position: position, playWhenReady: _playIntent);
+  }
+
+  Future<void> _switchLocal() async {
+    if (!mounted || _closed || _loading || !_canSwitchLocal) return;
+    final current = _detail.episodes[_index];
+    final localIndex = _episodeIndexIn(_localDetail, current);
+    if (localIndex < 0) return;
+    final position = _currentPosition;
+    setState(() {
+      _detail = _localDetail;
+      _index = localIndex;
+      if (_openedIndex >= 0) _openedIndex = localIndex;
+      _mobileTab = 0;
+      _forceOnline = false;
+      _forceLocal = true;
+    });
+    await _play(localIndex, position: position, playWhenReady: _playIntent);
   }
 
   Future<void> _retry({int? quality}) async {
@@ -1147,7 +1489,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       _automaticFullscreenSuppressed = !fullscreen;
     });
     try {
-      if (Platform.isWindows) {
+      if (Platform.isWindows || Platform.isMacOS) {
         await windowManager.setFullScreen(fullscreen);
       } else if (_mobile) {
         await (_orientationController?.setPlayback(
@@ -1194,8 +1536,9 @@ class _PlayerScreenState extends State<PlayerScreen>
       preload: true,
     );
     await widget.store.setPlaybackPreferences(nextPreferences);
-    if (!mounted || _closed || widget.store.profileEpoch != _profileEpoch)
+    if (!mounted || _closed || widget.store.profileEpoch != _profileEpoch) {
       return;
+    }
     final qualityChanged = nextPreferences.quality != _requestedQuality;
     _enhancement.setPreferences(nextPreferences.enhancement);
     setState(() {
@@ -1218,7 +1561,7 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   Future<void> _toggleFavorite() async {
     try {
-      await widget.store.toggleFavorite(widget.detail.drama);
+      await widget.store.toggleFavorite(_detail.drama);
       if (mounted && !_closed) setState(() {});
     } catch (_) {
       _notice('追剧记录未能保存，请检查存储空间后重试');
@@ -1226,7 +1569,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   }
 
   Future<void> _toggleDanmaku() async {
-    if (widget.detail.drama.source != 'hongguo') return;
+    if (_detail.drama.source != 'hongguo') return;
     try {
       await _setPreferences(_preferences.copyWith(danmaku: !_danmakuEnabled));
     } catch (_) {
@@ -1250,31 +1593,40 @@ class _PlayerScreenState extends State<PlayerScreen>
         widget.mediaId != null) {
       return;
     }
-    final added = await widget.repository.enqueueDownloads(
-      widget.detail,
+    final added = await widget.repository.enqueueDownloadsOnRoute(
+      _detail,
       selection.episodes,
       quality: selection.quality,
+      preferredRoute:
+          selection.quality == 0 || selection.quality == _plan?.quality
+          ? _manualDownloadRoute
+          : 0,
+      playback: _plan,
     );
     if (!mounted || _closed) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(added == 0 ? '所选集数已在下载列表中' : '已加入 $added 集，已有任务自动跳过'),
-        action: SnackBarAction(
-          label: '查看',
-          onPressed: () {
-            Navigator.of(context).push(
-              MaterialPageRoute<void>(
-                builder: (_) => DownloadsScreen(
-                  repository: widget.repository,
-                  store: widget.store,
-                ),
-              ),
-            );
-          },
+    showDownloadQueuedNotice(
+      context,
+      added: added,
+      onView: () => Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => DownloadsScreen(
+            repository: widget.repository,
+            store: widget.store,
+          ),
         ),
       ),
     );
   }
+
+  Future<void> _downloadEpisodes(List<Episode> episodes) =>
+      _submitDownloadSelection(
+        DownloadSelection(episodes, widget.store.downloadPreferences.quality),
+      );
+
+  bool get _downloadsAvailable =>
+      widget.repository.supportsDownloads &&
+      widget.store.canDownload &&
+      widget.mediaId == null;
 
   Future<void> _openPanel(PlayerMenuSection section) async {
     if (_panelOpen || _closed) return;
@@ -1295,17 +1647,18 @@ class _PlayerScreenState extends State<PlayerScreen>
             data: menuTheme,
             child: PlayerMenu(
               section: section,
-              episodes: widget.detail.episodes,
+              episodes: _detail.episodes,
               currentIndex: _index,
               preferences: _preferences,
               qualities: _plan?.qualities ?? [],
               actualQuality: _plan?.quality ?? 0,
               local: _plan?.local == true,
-              favorite: widget.store.isFavorite(widget.detail.drama.id),
+              favorite: widget.store.isFavorite(_detail.drama.id),
               mobile: _mobile,
               onEpisode: (index) => Navigator.pop(menuContext, index),
+              onDownload: _downloadsAvailable ? _downloadEpisodes : null,
               onPreferences: _setPreferences,
-              showDanmaku: widget.detail.drama.source == 'hongguo',
+              showDanmaku: _detail.drama.source == 'hongguo',
               danmakuStatus: _danmaku.status,
               onRetryDanmaku: _danmaku.canRetry ? _danmaku.retry : null,
               preloadStatus: _preloader.status,
@@ -1314,8 +1667,15 @@ class _PlayerScreenState extends State<PlayerScreen>
                 unawaited(_enhancement.toggleCompare());
                 Navigator.pop(menuContext);
               },
-              onFavorite: () =>
-                  widget.store.toggleFavorite(widget.detail.drama),
+              onFavorite: () => widget.store.toggleFavorite(_detail.drama),
+              subtitleTracks: _subtitleTracks,
+              subtitleTrackId: _player.state.track.subtitle.id,
+              subtitleDelay: _subtitleDelay,
+              subtitleFontSize: _subtitleFontSize,
+              onSubtitle: (id) => unawaited(_selectSubtitle(id)),
+              onSubtitleFile: _openSubtitleFile,
+              onSubtitleDelay: _adjustSubtitleDelay,
+              onSubtitleFontSize: _adjustSubtitleFontSize,
             ),
           ),
         ),
@@ -1329,6 +1689,127 @@ class _PlayerScreenState extends State<PlayerScreen>
         _playerFocus.requestFocus();
       }
     }
+  }
+
+  /// 切换字幕轨：'auto' 自动、'no' 关闭、其余为具体字幕轨 id。
+  Future<void> _selectSubtitle(String id) async {
+    try {
+      final SubtitleTrack track;
+      if (id == 'no') {
+        track = SubtitleTrack.no();
+      } else if (id == 'auto') {
+        track = SubtitleTrack.auto();
+      } else {
+        track = _subtitleTracks.firstWhere(
+          (candidate) => candidate.id == id,
+          orElse: () => SubtitleTrack.auto(),
+        );
+      }
+      await _player.setSubtitleTrack(track);
+      _menuRevision.value++;
+      _notice(switch (id) {
+        'no' => '已关闭字幕',
+        'auto' => '字幕已切换为自动',
+        _ => '字幕已切换',
+      });
+    } catch (_) {
+      _notice('字幕切换失败，请重试');
+    }
+  }
+
+  /// 选择本地字幕文件（.srt / .ass / .ssa / .vtt）并作为外挂字幕加载。
+  Future<void> _openSubtitleFile() async {
+    try {
+      final file = await FilePicker.pickFile(
+        dialogTitle: '选择字幕文件',
+        type: FileType.custom,
+        allowedExtensions: ['srt', 'ass', 'ssa', 'vtt', 'sub', 'smi'],
+      );
+      if (file == null || _closed) return;
+      final path = file.path;
+      if (path != null && path.isNotEmpty) {
+        // 交给 mpv 直接读取文件：自动识别编码（含 GBK/BIG5）并完整支持 ASS 特效。
+        await _player.setSubtitleTrack(
+          SubtitleTrack.uri(path, title: file.name, language: '外部字幕'),
+        );
+      } else {
+        final bytes = await file.readAsBytes();
+        await _player.setSubtitleTrack(
+          SubtitleTrack.data(
+            utf8.decode(bytes, allowMalformed: true),
+            title: file.name,
+            language: '外部字幕',
+          ),
+        );
+      }
+      _menuRevision.value++;
+      _notice('字幕文件已加载：${file.name}');
+    } catch (_) {
+      _notice('字幕文件加载失败，请确认文件格式（srt / ass / ssa / vtt）');
+    }
+  }
+
+  /// 调整字幕延迟（正数延后、负数提前），单位秒。
+  Future<void> _adjustSubtitleDelay(double delta) async {
+    final next = (_subtitleDelay + delta).clamp(-30.0, 30.0);
+    _subtitleDelay = double.parse(next.toStringAsFixed(1));
+    try {
+      final platform = _player.platform;
+      if (platform is NativePlayer) {
+        await setPlaybackProperty(
+          platform.command,
+          'sub-delay',
+          '$_subtitleDelay',
+        );
+      }
+      _menuRevision.value++;
+    } catch (_) {
+      _notice('字幕延迟调整失败');
+    }
+  }
+
+  /// 调整字幕字号（mpv sub-font-size，默认 55）。
+  Future<void> _adjustSubtitleFontSize(int delta) async {
+    final next = (_subtitleFontSize + delta).clamp(30, 90);
+    if (next == _subtitleFontSize) return;
+    _subtitleFontSize = next;
+    try {
+      final platform = _player.platform;
+      if (platform is NativePlayer) {
+        await setPlaybackProperty(
+          platform.command,
+          'sub-font-size',
+          '$_subtitleFontSize',
+        );
+      }
+      _menuRevision.value++;
+    } catch (_) {
+      _notice('字幕大小调整失败');
+    }
+  }
+
+  /// mpv 的字幕延迟等选项在切换剧集后会随文件重置，需要在每次打开媒体后重新应用。
+  Future<void> _reapplySubtitleStyle() async {
+    if (_subtitleDelay == 0 && _subtitleFontSize == 55) return;
+    try {
+      final platform = _player.platform;
+      if (platform is NativePlayer) {
+        if (_subtitleDelay != 0) {
+          await setPlaybackProperty(
+            platform.command,
+            'sub-delay',
+            '$_subtitleDelay',
+          );
+        }
+        if (_subtitleFontSize != 55) {
+          await setPlaybackProperty(
+            platform.command,
+            'sub-font-size',
+            '$_subtitleFontSize',
+          );
+        }
+      }
+    } catch (_) {}
   }
 
   Future<void> _seekTo(Duration target) async {
@@ -1373,7 +1854,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         builder: (_) => Theme(
           data: televisionTheme(AppTheme.dark),
           child: TelevisionEpisodeDialog(
-            episodes: widget.detail.episodes,
+            episodes: _detail.episodes,
             currentIndex: _index,
           ),
         ),
@@ -1401,11 +1882,11 @@ class _PlayerScreenState extends State<PlayerScreen>
               speed: _speed,
               quality: _requestedQuality,
               qualities: _plan?.qualities ?? [],
-              favorite: widget.store.isFavorite(widget.detail.drama.id),
+              favorite: widget.store.isFavorite(_detail.drama.id),
               onFavorite: _toggleFavorite,
               autoAdvance: _autoAdvance,
               danmaku: _danmakuEnabled,
-              showDanmaku: widget.detail.drama.source == 'hongguo',
+              showDanmaku: _detail.drama.source == 'hongguo',
               danmakuStatus: _danmaku.status,
               onRetryDanmaku: _danmaku.canRetry ? _danmaku.retry : null,
               preload: _preloadEnabled,
@@ -1449,6 +1930,8 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   @override
   void dispose() {
+    UpdateActivity.leavePlayer();
+    CacheRuntime.unregisterPlayer(this);
     _closed = true;
     final enhancementClosed = _enhancement.close();
     LanController.current?.detachPlayback(_lanIdentity);
@@ -1475,13 +1958,13 @@ class _PlayerScreenState extends State<PlayerScreen>
     unawaited(widget.repository.release(_session));
     unawaited(_loader.close().catchError((Object _) {}));
     unawaited(
-      _operations.catchError((Object _) {}).then((_) async {
-        await _interactions.pendingRates.catchError((Object _) {});
-        await enhancementClosed.catchError((Object _) {});
-        await _player.dispose();
-      }),
+      releasePlaybackResources(
+        stop: _player.stop,
+        dispose: _player.dispose,
+        pending: [_operations, _interactions.pendingRates, enhancementClosed],
+      ),
     );
-    if (Platform.isWindows) {
+    if (Platform.isWindows || Platform.isMacOS) {
       unawaited(windowManager.setFullScreen(false));
     } else if (_mobile || _television && Platform.isAndroid) {
       unawaited(
@@ -1521,7 +2004,7 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   Widget _buildPlayer(BuildContext context) {
     final theme = Theme.of(context);
-    final title = widget.detail.drama.title;
+    final title = _detail.drama.title;
     final fullscreen = _showFullscreen;
     final pictureInPicture = _pictureInPictureVisible;
     return PopScope(
@@ -1556,19 +2039,16 @@ class _PlayerScreenState extends State<PlayerScreen>
                 : theme.scaffoldBackgroundColor,
             appBar: pictureInPicture || fullscreen || _mobile
                 ? null
-                : AppBar(
-                    title: Text(
-                      title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    actions: [
-                      IconButton(
-                        tooltip: '旋转与全屏',
-                        onPressed: _rotate,
-                        icon: const Icon(Icons.screen_rotation_alt_rounded),
-                      ),
-                    ],
+                : PlaybackRoutesHeader(
+                    title: title,
+                    routes: _showRouteBar ? _routeBar() : null,
+                    width: MediaQuery.sizeOf(context).width,
+                    textScaler: MediaQuery.textScalerOf(context),
+                    titleStyle:
+                        theme.appBarTheme.titleTextStyle ??
+                        theme.textTheme.titleLarge!,
+                    textDirection: Directionality.of(context),
+                    onRotate: _rotate,
                   ),
             body: pictureInPicture
                 ? _videoPane(context)
@@ -1635,12 +2115,58 @@ class _PlayerScreenState extends State<PlayerScreen>
     );
   }
 
+  Future<void> _openHeguoOfficial(Uri sourcePage) async {
+    var opened = false;
+    final segments = sourcePage.pathSegments;
+    if ((Platform.isAndroid || Platform.isIOS) &&
+        segments.length >= 3 &&
+        segments[0] == 'episode') {
+      final payload = jsonEncode({
+        'bookId': segments[1],
+        'chapterId': segments[2],
+        'channelCode': Platform.isIOS ? 'VHSE1000003' : 'VHSE1000002',
+        'tfType': 'opsType',
+      });
+      final appUri = Uri.parse(
+        'hmjc://app.client?param=${Uri.encodeComponent(payload)}',
+      );
+      try {
+        opened = await launchUrl(appUri, mode: LaunchMode.externalApplication);
+      } on PlatformException {
+        opened = false;
+      }
+    }
+    if (!opened) {
+      try {
+        opened = await launchUrl(
+          sourcePage,
+          mode: LaunchMode.externalApplication,
+        );
+      } on PlatformException {
+        opened = false;
+      }
+    }
+    if (!opened && mounted) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('无法打开河马官方页面')));
+    }
+  }
+
   Widget _videoPane(BuildContext context) {
+    final pageValue = '${_detail.episodes[_index].raw['pageUrl'] ?? ''}'.trim();
+    final parsedPage = Uri.tryParse(pageValue);
+    final sourcePage =
+        _detail.drama.source == 'heguo' &&
+            parsedPage != null &&
+            (parsedPage.scheme == 'https' || parsedPage.scheme == 'http')
+        ? parsedPage
+        : null;
     final videoTheme = _television
         ? televisionTheme(AppTheme.dark)
         : AppTheme.dark;
     final title =
-        '${widget.detail.drama.title} · 第 ${widget.detail.episodes[_index].number} 集${_plan?.local == true ? ' · 本地' : ''}${widget.detail.episodes[_index].vip ? ' · VIP 试看' : ''}${(_plan?.routeIndex ?? 0) > 0 ? ' · 线路 ${_plan!.routeIndex + 1}' : ''}';
+        '${_detail.drama.title} · 第 ${_detail.episodes[_index].number} 集${_plan?.local == true ? ' · 本地' : ''}${_detail.episodes[_index].vip ? ' · VIP 试看' : ''}${(_plan?.routeIndex ?? 0) > 0 ? ' · 线路 ${_plan!.routeIndex + 1}' : ''}';
     final hideOverlayForPictureInPicture = _pictureInPictureVisible;
     final Widget controls = hideOverlayForPictureInPicture
         ? const SizedBox.shrink()
@@ -1654,7 +2180,7 @@ class _PlayerScreenState extends State<PlayerScreen>
             onTogglePlayback: _togglePlayback,
             onSeek: _seek,
             onPrevious: _index > 0 ? () => _play(_index - 1) : null,
-            onNext: _index + 1 < widget.detail.episodes.length
+            onNext: _index + 1 < _detail.episodes.length
                 ? () => _play(_index + 1)
                 : null,
             onEpisodes: () => _televisionEpisodes(context),
@@ -1678,13 +2204,14 @@ class _PlayerScreenState extends State<PlayerScreen>
             onSeek: _seekTo,
             speed: _speed,
             qualityLabel: _qualityLabel,
-            showDanmaku: widget.detail.drama.source == 'hongguo',
+            showDanmaku: _detail.drama.source == 'hongguo',
             danmakuEnabled: _danmakuEnabled,
             danmakuStatus: _danmaku.status,
             onEpisodes: () => _openPanel(PlayerMenuSection.episodes),
             onSpeed: () => _openPanel(PlayerMenuSection.speed),
             onQuality: () => _openPanel(PlayerMenuSection.quality),
-            onDanmaku: widget.detail.drama.source == 'hongguo'
+            onSubtitles: () => _openPanel(PlayerMenuSection.subtitles),
+            onDanmaku: _detail.drama.source == 'hongguo'
                 ? _toggleDanmaku
                 : null,
             onRetryDanmaku: _danmaku.canRetry
@@ -1695,7 +2222,7 @@ class _PlayerScreenState extends State<PlayerScreen>
                 ? _enterPictureInPicture
                 : null,
             onPrevious: _index > 0 ? () => _play(_index - 1) : null,
-            onNext: _index + 1 < widget.detail.episodes.length
+            onNext: _index + 1 < _detail.episodes.length
                 ? () => _play(_index + 1)
                 : null,
           );
@@ -1729,7 +2256,7 @@ class _PlayerScreenState extends State<PlayerScreen>
                 widget.videoBuilder!(layeredControls)
               else if (_player is LunaExoPlayer)
                 LunaExoVideoView(
-                  player: _player as LunaExoPlayer,
+                  player: _player,
                   fit: BoxFit.contain,
                   controls: (_) => layeredControls,
                 )
@@ -1767,8 +2294,33 @@ class _PlayerScreenState extends State<PlayerScreen>
                       alignment: WrapAlignment.center,
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
+                        if (_detail.drama.source == 'sorani' &&
+                            soraniLoginRequired(_error))
+                          FilledButton.icon(
+                            onPressed: () async {
+                              final connected = await openSoraniLogin(
+                                context,
+                                repository: widget.repository,
+                                store: widget.store,
+                              );
+                              if (connected && mounted) _retry();
+                            },
+                            icon: const Icon(Icons.login),
+                            label: const Text('登录青空账号后重试'),
+                          ),
+                        if (sourcePage != null)
+                          FilledButton.tonalIcon(
+                            onPressed: () => _openHeguoOfficial(sourcePage),
+                            icon: const Icon(Icons.open_in_browser_rounded),
+                            label: Text(
+                              Platform.isAndroid || Platform.isIOS
+                                  ? '在河马官方应用打开'
+                                  : '打开河马原站',
+                            ),
+                          ),
                         FilledButton.tonalIcon(
-                          onPressed: () => DiaryService.showDiaryDialog(context),
+                          onPressed: () =>
+                              DiaryService.showDiaryDialog(context),
                           icon: const Icon(Icons.receipt_long_rounded),
                           label: const Text('查看播放日记'),
                         ),
@@ -1779,12 +2331,12 @@ class _PlayerScreenState extends State<PlayerScreen>
                             label: const Text('改为在线播放'),
                           )
                         else if (!_localFailure &&
-                              !widget.localOnly &&
-                              widget.repository.supportsSourceManagement)
+                            !widget.localOnly &&
+                            widget.repository.supportsSourceManagement)
                           SourceDiagnosticsButton(
                             repository: widget.repository,
                             store: widget.store,
-                            drama: widget.detail.drama,
+                            drama: _detail.drama,
                           ),
                       ],
                     ),
@@ -1859,6 +2411,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         top: false,
         child: Column(
           children: [
+            if (_showRouteBar) _routeBar(),
             _mobileTabs(colors),
             Expanded(
               child: Padding(
@@ -1924,7 +2477,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   }
 
   Widget _mobileSynopsis() {
-    final drama = widget.detail.drama;
+    final drama = _detail.drama;
     final colors = Theme.of(context).colorScheme;
     final meta = [
       SourceSite.byId(drama.source).name,
@@ -1999,9 +2552,9 @@ class _PlayerScreenState extends State<PlayerScreen>
           ],
           const SizedBox(height: 12),
           Text(body, style: const TextStyle(height: 1.55)),
-          if (widget.detail.warning.isNotEmpty) ...[
+          if (_detail.warning.isNotEmpty) ...[
             const SizedBox(height: 12),
-            Text(widget.detail.warning, style: TextStyle(color: colors.error)),
+            Text(_detail.warning, style: TextStyle(color: colors.error)),
           ],
         ],
       ),
@@ -2082,7 +2635,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       );
     }
     return DownloadPicker(
-      detail: widget.detail,
+      detail: _detail,
       preferences: widget.store.downloadPreferences,
       embedded: true,
       onSubmit: _submitDownloadSelection,
@@ -2091,12 +2644,21 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   Widget _episodePanel({bool compact = false}) => ColoredBox(
     color: Theme.of(context).colorScheme.surface,
-    child: PlayerEpisodeGrid(
-      episodes: widget.detail.episodes,
-      currentIndex: _index,
-      compact: compact,
-      title: compact ? '剧集' : '选集',
-      onSelected: (index) => _play(index),
+    child: Column(
+      children: [
+        if (_mobile && !compact && _showRouteBar) _routeBar(),
+        if (widget.siteSelector != null) widget.siteSelector!,
+        Expanded(
+          child: PlayerEpisodeGrid(
+            episodes: _detail.episodes,
+            currentIndex: _index,
+            compact: compact,
+            title: compact ? '剧集' : '选集',
+            onSelected: (index) => _play(index),
+            onDownload: _downloadsAvailable ? _downloadEpisodes : null,
+          ),
+        ),
+      ],
     ),
   );
 }

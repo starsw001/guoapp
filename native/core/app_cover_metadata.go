@@ -11,6 +11,7 @@ import (
 
 var coverMetaTag = regexp.MustCompile(`(?is)<meta\b[^>]*>`)
 
+// nativeCoverAddress 取得当前作品海报的来源地址。
 func (d *Downloader) nativeCoverAddress(ctx context.Context, drama nativeDrama) (string, error) {
 	source, id, valid := splitProviderDramaID(drama.ID)
 	if !valid {
@@ -75,32 +76,54 @@ func (d *Downloader) nativeCoverAddress(ctx context.Context, drama nativeDrama) 
 			}
 		}
 		return "", errors.New("详情暂未返回海报地址")
-	case sourceHuangguoAI, sourceHuangguoVideo:
-		route := "/detail/" + url.PathEscape(id) + "/"
-		if source == sourceHuangguoAI && !rankingSourceID.MatchString(id) {
+	case sourceHuangguoAI:
+		base := d.providerBaseURL(source)
+		if origin := huangguoWorkOrigin(id); origin != "" {
+			base = origin
+		}
+		pageURL, owner, err := huangguoWorkAddress(base, "", id)
+		if err != nil {
+			return "", err
+		}
+		ctx = context.WithValue(ctx, providerTextNoCacheKey{}, true)
+		body, actual, err := d.fetchHuangguoDirectText(ctx, pageURL, base+"/")
+		if err != nil {
+			return "", err
+		}
+		_, actualOwner, valid := huangguoWorkRoute(actual)
+		if !valid || actualOwner != owner || huangguoWorkOrigin(actual) != huangguoWorkOrigin(pageURL) {
+			return "", errors.New("海报详情重定向到其他域名或作品")
+		}
+		fresh, err := parseHuangguoSortDetail(body, actual, Drama{ID: drama.ID, Source: source, SourceID: id})
+		return nativeNormalize(fresh).Cover, err
+	case sourceHuangguoVideo:
+		parts := strings.Split(id, "/")
+		if len(parts) == 1 {
+			parts = []string{"series", id}
+		}
+		if len(parts) != 2 || (parts[0] != "series" && parts[0] != "video") || !rankingSourceID.MatchString(parts[1]) {
 			return "", errors.New("无效的黄果剧集 ID")
 		}
-		if source == sourceHuangguoVideo {
-			parts := strings.Split(id, "/")
-			if len(parts) == 1 {
-				parts = []string{"series", id}
-			}
-			if len(parts) != 2 || (parts[0] != "series" && parts[0] != "video") || !rankingSourceID.MatchString(parts[1]) {
-				return "", errors.New("无效的黄果剧集 ID")
-			}
-			route = "/" + parts[0] + "/" + url.PathEscape(parts[1])
-		}
-		pageURL := d.providerBaseURL(source) + route
+		pageURL := d.providerBaseURL(source) + "/" + parts[0] + "/" + url.PathEscape(parts[1])
 		body, err := d.fetchProviderText(ctx, pageURL, d.providerBaseURL(source)+"/")
 		if err != nil {
 			return "", err
 		}
 		fresh, err := parseHuangguoSortDetail(body, pageURL, Drama{ID: drama.ID, Source: source, SourceID: id})
 		return nativeNormalize(fresh).Cover, err
+	default:
+		if isDuanjuProviderSource(source) {
+			fresh, _, err := d.fetchDuanjuDetail(ctx, source, id)
+			if err != nil {
+				return "", err
+			}
+			return nativeNormalize(fresh).Cover, nil
+		}
 	}
 	return "", errors.New("该站源暂无封面补齐接口")
 }
 
+// providerCoverAddress 按站源规则取得作品海报地址。
 func providerCoverAddress(value any, pageURL string) string {
 	switch item := value.(type) {
 	case []any:
@@ -133,6 +156,7 @@ func providerCoverAddress(value any, pageURL string) string {
 	return ""
 }
 
+// hongguoCoverAddress 取得红果作品的海报地址。
 func hongguoCoverAddress(values ...string) string {
 	for _, value := range values {
 		value = strings.TrimSpace(value)

@@ -37,4 +37,17 @@ ios/Flutter/Generated.xcconfig
 ios/Flutter/flutter_export_environment.sh
 ios/Runner/GeneratedPluginRegistrant.*
 ios/DuanjuCore/*.xcframework/
+macos/Pods/
+macos/Flutter/ephemeral/
+macos/Flutter/Flutter-Generated.xcconfig
+macos/Runner/GeneratedPluginRegistrant.*
+macos/DuanjuCore/*.xcframework/
 **/xcuserdata/
+/download/
+/app-data/
+/logs/
+*.credentials.json
+*.key
+.dev.vars
+.dev.vars.*
+.wrangler/

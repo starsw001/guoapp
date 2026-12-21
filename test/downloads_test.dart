@@ -1,6 +1,7 @@
 import 'package:duanju_app/core_bridge.dart';
 import 'package:duanju_app/detail_screen.dart';
 import 'package:duanju_app/downloads_screen.dart';
+import 'package:duanju_app/download_folders.dart';
 import 'package:duanju_app/home_screen.dart';
 import 'package:duanju_app/local_store.dart';
 import 'package:duanju_app/models.dart';
@@ -15,6 +16,25 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'fixtures.dart';
 import 'player_fixtures.dart';
 import 'remote_test_helpers.dart';
+
+class RecordingFolderOpener extends DownloadFolderOpener {
+  RecordingFolderOpener() : super(desktopSupported: true);
+  final opened = <String>[];
+  final resolved = <List<String>>[];
+  bool fail = false;
+  @override
+  Future<String> resolve(
+    AppRepository repository,
+    Iterable<DownloadJob> jobs,
+  ) async {
+    resolved.add(jobs.map((j) => j.id).toList());
+    if (fail) throw AppFailure('找不到已下载的 MP4');
+    return r'D:\fixture\已下载剧集';
+  }
+
+  @override
+  Future<void> open(String directory) async => opened.add(directory);
+}
 
 class DownloadRepository extends FixtureRepository {
   final commands = <String>[];
@@ -137,6 +157,94 @@ void main() {
     }
   }
 
+  testWidgets(
+    'completed collection and episode open folder without playback or deletion',
+    (tester) async {
+      size(tester, const Size(1100, 900));
+      final repository = DownloadRepository();
+      repository.jobs = [
+        repository.job(1, 'completed'),
+        repository.job(2, 'failed'),
+      ];
+      final store = await makeStore();
+      final folders = RecordingFolderOpener();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DownloadsScreen(
+            repository: repository,
+            store: store,
+            folderOpener: folders,
+          ),
+        ),
+      );
+      await tick(tester);
+      await tester.tap(find.byTooltip('测试短剧 · 合集操作'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(
+          const ValueKey('download-collection-open-folder-hongguo:100'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(folders.opened, [r'D:\fixture\已下载剧集']);
+      expect(folders.resolved.single, ['1', '2']);
+      await tester.tap(find.text('测试短剧'));
+      await tick(tester);
+      await tester.tap(find.byTooltip('分集操作').first);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('download-episode-open-folder-1')),
+      );
+      await tester.pumpAndSettle();
+      expect(folders.opened.length, 2);
+      expect(folders.resolved.last, ['1']);
+      expect(repository.commands, isEmpty);
+      expect(repository.localCalls, 0);
+      expect(repository.onlineCalls, 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'empty collection disables folder action and missing file gives message',
+    (tester) async {
+      size(tester, const Size(1100, 900));
+      final repository = DownloadRepository();
+      repository.jobs = [repository.job(1, 'failed')];
+      final store = await makeStore();
+      final folders = RecordingFolderOpener()..fail = true;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DownloadsScreen(
+            repository: repository,
+            store: store,
+            folderOpener: folders,
+          ),
+        ),
+      );
+      await tick(tester);
+      await tester.tap(find.byTooltip('测试短剧 · 合集操作'));
+      await tester.pumpAndSettle();
+      final menu = find.byKey(
+        const ValueKey('download-collection-open-folder-hongguo:100'),
+      );
+      expect(tester.widget<PopupMenuItem<String>>(menu).enabled, isFalse);
+      Navigator.of(tester.element(menu)).pop();
+      await tester.pumpAndSettle();
+      repository.jobs = [repository.job(1, 'completed')];
+      await tester.pump(const Duration(seconds: 2));
+      await tick(tester);
+      await tester.tap(find.byTooltip('测试短剧 · 合集操作'));
+      await tester.pumpAndSettle();
+      await tester.tap(menu);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('找不到已下载的 MP4'), findsOneWidget);
+      expect(folders.opened, isEmpty);
+      expect(repository.commands, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   test(
     'local-only loader never falls through to online; explicit online bypasses it',
     () async {
@@ -220,10 +328,89 @@ void main() {
           find.text(added == 0 ? '所选集数已在下载列表中' : '已加入 2 集，已有任务自动跳过'),
           findsOneWidget,
         );
+        final view = find.byKey(const ValueKey('download-notice-view'));
+        final close = find.byKey(const ValueKey('download-notice-close'));
+        expect(view, findsOneWidget);
+        expect(close, findsOneWidget);
+        expect(tester.getCenter(view).dx, lessThan(tester.getCenter(close).dx));
+        if (added > 0) {
+          await tester.tap(close);
+          await tester.pumpAndSettle();
+          expect(find.text('已加入 2 集，已有任务自动跳过'), findsNothing);
+        } else {
+          await tester.pump(const Duration(seconds: 9));
+          expect(find.text('所选集数已在下载列表中'), findsOneWidget);
+          await tester.pump(const Duration(seconds: 2));
+          await tester.pumpAndSettle();
+          expect(find.text('所选集数已在下载列表中'), findsNothing);
+        }
         expect(tester.takeException(), isNull);
       },
     );
   }
+
+  testWidgets(
+    'downloaded playback expands to all episodes when switching online',
+    (tester) async {
+      size(tester, const Size(1280, 720));
+      final repository = DownloadRepository();
+      repository.jobs = [repository.job(2, 'completed')];
+      final store = await makeStore();
+      final player = ScriptedPlayer();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: DownloadsScreen(
+            repository: repository,
+            store: store,
+            playerBuilder: (detail, index, position) => PlayerScreen(
+              detail: detail,
+              initialIndex: index,
+              initialPosition: position,
+              repository: repository,
+              store: store,
+              localOnly: true,
+              playerFactory: () => Player(platformPlayer: player),
+              videoBuilder: (controls) => controls,
+            ),
+          ),
+        ),
+      );
+      await tick(tester);
+      await tester.tap(find.text('测试短剧'));
+      await tick(tester);
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const ValueKey('download-task-2')),
+          matching: find.byType(ListTile),
+        ),
+      );
+      await tick(tester);
+      expect(find.text('选集 · 1 集'), findsOneWidget);
+      expect(find.byKey(const ValueKey('play-episode-2')), findsOneWidget);
+      expect(find.byKey(const ValueKey('play-episode-1')), findsNothing);
+      expect(repository.detailCalls, 0);
+      expect(repository.localCalls, 1);
+      await tester.tap(find.byKey(const ValueKey('playback-switch-online')));
+      await tick(tester);
+      expect(repository.detailCalls, 1);
+      expect(repository.onlineCalls, 1);
+      expect(find.text('选集 · 3 集'), findsOneWidget);
+      expect(find.byKey(const ValueKey('play-episode-1')), findsOneWidget);
+      expect(find.byKey(const ValueKey('play-episode-2')), findsOneWidget);
+      expect(find.byKey(const ValueKey('play-episode-3')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('play-episode-3')));
+      await tick(tester);
+      expect(repository.onlineCalls, 2);
+      expect(repository.localCalls, 1);
+      expect(player.opened.last.uri, contains('online.mp4'));
+      expect(find.byKey(const ValueKey('playback-switch-local')), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tick(tester);
+      expect(player.disposed, isTrue);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('mobile player moves download and follow into tabs', (
     tester,
@@ -325,23 +512,37 @@ void main() {
       ),
     );
     await tick(tester);
-    await tester.tap(find.byKey(const ValueKey('pause-1')));
+    await tester.tap(find.text('测试短剧'));
+    await tick(tester);
+    await tester.tap(find.byTooltip('分集操作').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('暂停'));
     await tick(tester);
     expect(repository.commands, ['pause:1']);
-    await tester.tap(find.byKey(const ValueKey('resume-1')));
+    await tester.tap(find.byTooltip('分集操作').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('继续 / 重试'));
     await tick(tester);
     expect(repository.commands.last, 'resume:1');
-    await tester.tap(find.text('已下载').first);
+    await tester.tap(find.byTooltip('筛选下载合集'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ChoiceChip, '已下载'));
+    await tester.tap(find.text('应用'));
+    await tester.pumpAndSettle();
     await tick(tester);
     expect(find.byKey(const ValueKey('download-task-1')), findsNothing);
-    await tester.tap(find.byKey(const ValueKey('remove-2')));
+    await tester.tap(find.byTooltip('分集操作'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('删除视频'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('保留'));
     await tester.pumpAndSettle();
     expect(repository.commands, isNot(contains('remove:2')));
-    await tester.tap(find.byKey(const ValueKey('remove-2')));
+    await tester.tap(find.byTooltip('分集操作'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('删除'));
+    await tester.tap(find.text('删除视频'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认删除'));
     await tester.pumpAndSettle();
     expect(repository.commands.last, 'remove:2');
     expect(find.text('暂无符合条件的任务'), findsOneWidget);
@@ -384,7 +585,14 @@ void main() {
         ),
       );
       await tick(tester);
-      await tester.tap(find.byKey(const ValueKey('local-play-3')));
+      await tester.tap(find.text('测试短剧'));
+      await tick(tester);
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const ValueKey('download-task-3')),
+          matching: find.byType(ListTile),
+        ),
+      );
       await tester.pumpAndSettle();
       expect(find.text('offline player'), findsOneWidget);
       expect(repository.detailCalls, 0);
@@ -437,8 +645,11 @@ void main() {
         expect(player.opened.last.start, const Duration(seconds: 28));
         await tester.tap(find.byTooltip('下一集').last);
         await tick(tester);
-        expect(player.opened.last.uri, contains('local.mp4'));
-        expect(repository.onlineCalls, 1);
+        expect(
+          player.opened.last.uri,
+          contains(localOnly ? 'online.mp4' : 'local.mp4'),
+        );
+        expect(repository.onlineCalls, localOnly ? 2 : 1);
         await tester.pumpWidget(const SizedBox.shrink());
         await tick(tester);
         expect(player.disposed, isTrue);
@@ -476,7 +687,7 @@ void main() {
   );
 
   testWidgets(
-    'TV download navigation and long queue remain usable with only the remote',
+    'TV collection and direct queue button resume long queues with only the remote',
     (tester) async {
       size(tester, const Size(960, 540));
       final repository = DownloadRepository();
@@ -494,18 +705,26 @@ void main() {
       await tester.pumpAndSettle();
       await tester.sendKeyEvent(LogicalKeyboardKey.select);
       await tester.pumpAndSettle();
-      focusRemote(tester, find.byKey(const ValueKey('download-task-1')));
+      Focus.of(tester.element(find.text('测试短剧'))).requestFocus();
       await tester.pumpAndSettle();
-      for (var i = 0; i < 12; i++) {
-        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-        await tester.pumpAndSettle();
-      }
       await tester.sendKeyEvent(LogicalKeyboardKey.select);
       await tester.pumpAndSettle();
-      expect(find.text('测试短剧 · 第 13 集').last, findsOneWidget);
+      expect(find.byKey(const ValueKey('download-task-1')), findsOneWidget);
+      final queueIcon = find
+          .descendant(
+            of: find.byKey(const ValueKey('download-queue-resume')),
+            matching: find.byType(Icon),
+          )
+          .first;
+      Focus.of(tester.element(queueIcon)).requestFocus();
+      await tester.pumpAndSettle();
       await tester.sendKeyEvent(LogicalKeyboardKey.select);
-      await tick(tester);
-      expect(repository.commands.last, 'resume:13');
+      await tester.pumpAndSettle();
+      expect(repository.commands.length, 20);
+      expect(
+        repository.commands,
+        containsAll(List.generate(20, (i) => 'resume:${i + 1}')),
+      );
       await tester.pumpWidget(const SizedBox.shrink());
       expect(tester.takeException(), isNull);
     },

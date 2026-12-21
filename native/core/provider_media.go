@@ -10,17 +10,33 @@ import (
 )
 
 type providerMedia struct {
-	credentials *providerMediaCredentials
-	URL         string
-	Referer     string
-	Duration    time.Duration
-	Playlist    string
-	HLSKey      []byte
-	CENCKey     []byte
-	Quality     int
-	Variants    []providerMedia
+	pending      *Task
+	credentials  *providerMediaCredentials
+	routeAddress string
+	Direct       bool
+	URL          string
+	Referer      string
+	Duration     time.Duration
+	Playlist     string
+	HLSKey       []byte
+	CENCKey      []byte
+	Quality      int
+	Variants     []providerMedia
 }
 
+func providerMediaRequestContext(ctx context.Context, media providerMedia) context.Context {
+	ctx = providerMediaContext(ctx, media.credentials)
+	if media.routeAddress == "" {
+		return ctx
+	}
+	address, err := url.Parse(media.URL)
+	if err != nil || address.Hostname() == "" {
+		return ctx
+	}
+	return cdnRouteContext(ctx, address.Hostname(), media.routeAddress)
+}
+
+// providerBaseURL 取得指定站源配置的基础地址。
 func (d *Downloader) providerBaseURL(source string) string {
 	source = canonicalProviderSource(source)
 	var configured, fallback string
@@ -46,23 +62,30 @@ func (d *Downloader) providerBaseURL(source string) string {
 	case sourceHanxiaoquan:
 		configured, fallback = d.cfg.HanxiaoquanURL, hanxiaoquanSiteBaseURL
 	default:
+		if spec, found := duanjuSourceSpecFor(source); found {
+			return d.duanjuBaseURL(spec.ID)
+		}
 		fallback = "https://d2pypzndaqisk.cloudfront.net"
 	}
 	return strings.TrimRight(firstNonEmpty(configured, fallback), "/")
 }
 
+// providerSourceForURL 根据地址判断其所属站源。
 func providerSourceForURL(raw string) string {
 	parsed, err := url.Parse(raw)
 	if err != nil {
 		return ""
 	}
 	host := strings.ToLower(parsed.Hostname())
+	if providerMediaOrigin(parsed) == normalizeHuangguoOrigin(huangguoAIBaseURL) {
+		return sourceHuangguoAI
+	}
 	switch {
 	case host == "huangguoai.com" || strings.HasSuffix(host, ".ediayikma.cc") || strings.HasSuffix(host, ".agdkczeyx.cc"):
 		return sourceHuangguoAI
 	case host == "huangguo.video":
 		return sourceHuangguoVideo
-	case host == "tideember.cc" || host == "xqjurgek.top":
+	case isHuangdouHost(host):
 		return sourceHuangdou
 	case host == "hongguoduanju.com" || host == "www.hongguoduanju.com":
 		return sourceHongguo
@@ -71,24 +94,30 @@ func providerSourceForURL(raw string) string {
 	case host == "ygdj7.com" || host == "www.ygdj7.com" ||
 		host == "analyze.buxefaex.cc" || strings.HasSuffix(host, ".buxefaex.cc") ||
 		strings.HasSuffix(host, ".fzchosdi.cc") ||
+		strings.HasSuffix(host, ".fdeizvfw.cc") ||
+		host == "ygdj37.com" || host == "www.ygdj37.com" ||
 		host == "delta.ygrwdsgt.cc" || host == "yeguodj.com" || host == "www.yeguodj.com":
 		return sourceYeguo
 	case host == "dsd.com.se" || host == "www.dsd.com.se":
 		return sourceDSD
 	case host == "sorani.net" || host == "www.sorani.net" || host == "api.sorani.cc" || host == "sorani.cc":
 		return sourceSorani
-	case host == "guipianwu.com" || host == "www.guipianwu.com":
+	case guipianKnownHost(host):
 		return sourceGuipian
 	case host == "jennyhow.com" || host == "www.jennyhow.com":
 		return sourceHanxiaoquan
 	default:
-		return ""
+		return duanjuSourceForHost(host)
 	}
 }
 
+// providerURLCandidates 为输入地址整理可尝试的站源地址候选。
 func (d *Downloader) providerURLCandidates(raw string) []string {
-	source := providerSourceForURL(raw)
-	if source == "" || source == sourceHuangju || source == sourceYeguo {
+	source := d.providerSourceForURL(raw)
+	if huangguoSource(source) {
+		return d.huangguoCandidates(source, raw)
+	}
+	if source == "" || source == sourceHuangju || source == sourceYeguo || isDuanjuProviderSource(source) {
 		return []string{raw}
 	}
 	parsed, _ := url.Parse(raw)
@@ -106,20 +135,25 @@ func (d *Downloader) providerURLCandidates(raw string) []string {
 	add(rehostProviderURL(parsed, preferred))
 	configured := d.providerBaseURL(source)
 	add(rehostProviderURL(parsed, configured))
-	if providerSourceForURL(configured) == "" {
-		return candidates
-	}
-	for _, candidate := range providerURLCandidates(raw) {
-		add(candidate)
-	}
 	return candidates
 }
 
+// resolveProviderMedia 解析站源媒体。
 func (d *Downloader) resolveProviderMedia(ctx context.Context, task Task) (providerMedia, error) {
 	chapter := task.Chapter
 	chapter.Source = canonicalProviderSource(chapter.Source)
 	if chapter.Source == "" {
 		chapter.Source = sourceFromDramaID(task.DramaID)
+	}
+	if chapter.Source == sourceHuangguoAI {
+		_, identifier, valid := splitProviderDramaID(task.DramaID)
+		if !valid {
+			return providerMedia{}, fmt.Errorf("作品标识无效")
+		}
+		if err := validateHuangguoWorkChapter(identifier, chapter); err != nil {
+			return providerMedia{}, err
+		}
+		ctx = context.WithValue(ctx, huangguoProbeOriginKey{}, huangguoWorkOrigin(identifier))
 	}
 	if chapter.Source == sourceCloudFront {
 		return d.resolveLegacyMedia(ctx, task)
@@ -141,6 +175,9 @@ func (d *Downloader) resolveProviderMedia(ctx context.Context, task Task) (provi
 	}
 	if chapter.Source == sourceHanxiaoquan {
 		return d.resolveHanxiaoquanMedia(ctx, task)
+	}
+	if isDuanjuProviderSource(chapter.Source) {
+		return d.resolveDuanjuMedia(ctx, task)
 	}
 	if strings.HasPrefix(chapter.VideoURL, "hongguo-cenc://") {
 		return d.resolveHongguoMedia(ctx, task)
@@ -183,6 +220,9 @@ func (d *Downloader) resolveProviderMedia(ctx context.Context, task Task) (provi
 	if chapter.PageURL != "" && (chapter.Source == sourceHuangguoAI || chapter.Source == sourceHuangguoVideo) {
 		responses := &playbackResponseURLs{}
 		pageContext := context.WithValue(ctx, playbackResponseURLsKey{}, responses)
+		if chapter.Source == sourceHuangguoAI {
+			pageContext = context.WithValue(pageContext, huangguoPlaybackPageReadKey{}, true)
+		}
 		body, err := d.fetchProviderText(pageContext, chapter.PageURL, media.Referer)
 		if err != nil {
 			return providerMedia{}, err
@@ -191,19 +231,26 @@ func (d *Downloader) resolveProviderMedia(ctx context.Context, task Task) (provi
 		if actual, ok := responses.values.Load(chapter.PageURL); ok {
 			pageURL = actual.(string)
 		}
+		media.Referer = pageURL
 		if chapter.Source == sourceHuangguoAI {
 			media.URL = parseAIVideoURL(body, pageURL)
+			if media.URL == "" {
+				media, err = d.resolveHuangguoAIPlayback(ctx, pageURL, chapter, task.Index)
+				if err != nil {
+					return providerMedia{}, err
+				}
+			}
 		} else {
 			media.URL = parseDataHLS(body, pageURL)
 		}
-		media.Referer = pageURL
 	}
 	if !isProviderHTTPMediaURL(media.URL) {
 		return providerMedia{}, fmt.Errorf("%s 未返回有效播放地址，请刷新章节或确认站点访问权限", chapter.Source)
 	}
 	parsed, _ := url.Parse(media.URL)
 	if strings.HasSuffix(strings.ToLower(parsed.Path), ".m3u8") {
-		playlist, finalURL, err := d.fetchMediaPlaylist(ctx, media.URL, media.Referer)
+		mediaContext := providerMediaRequestContext(ctx, media)
+		playlist, finalURL, err := d.fetchMediaPlaylist(mediaContext, media.URL, media.Referer)
 		if err != nil {
 			return providerMedia{}, fmt.Errorf("获取播放列表失败: %w", err)
 		}

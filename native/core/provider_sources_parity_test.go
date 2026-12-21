@@ -16,6 +16,7 @@ import (
 	"time"
 )
 
+// providerParityDownloader 返回站源ParityDownloader。
 func providerParityDownloader(t *testing.T, transport func(*http.Request, url.Values) (*http.Response, error)) *Downloader {
 	t.Helper()
 	d := sourceFixtureDownloader(t, func(request *http.Request) (*http.Response, error) {
@@ -39,6 +40,7 @@ func providerParityDownloader(t *testing.T, transport func(*http.Request, url.Va
 	return d
 }
 
+// TestProviderSourceParsesTextFixturesAndRejectsMismatchedIdentity 验证「Provider Source Parses Text Fixtures And Rejects Mismatched Identity」回归场景。
 func TestProviderSourceParsesTextFixturesAndRejectsMismatchedIdentity(t *testing.T) {
 	huangjuRow := map[string]any{"id": "77", "slug": "sample-drama", "title": "剧果样本", "totalEpisodes": json.Number("2"), "status": "completed", "categories": []any{"热播"}, "year": "2026", "score": "8.5"}
 	drama, err := huangjuDramaFromMap(huangjuRow, huangjuBaseURL, "")
@@ -66,16 +68,20 @@ func TestProviderSourceParsesTextFixturesAndRejectsMismatchedIdentity(t *testing
 	}
 }
 
+// TestYeguoDomainAliasesAndDefaultEndpoint 验证「Yeguo Domain Aliases And Default Endpoint」回归场景。
 func TestYeguoDomainAliasesAndDefaultEndpoint(t *testing.T) {
-	if got := (&Downloader{cfg: defaultConfig()}).providerBaseURL(sourceYeguo); got != "https://analyze.buxefaex.cc" {
+	if got := (&Downloader{cfg: defaultConfig()}).providerBaseURL(sourceYeguo); got != "https://yeguodj.com" {
 		t.Fatalf("unexpected default yeguo endpoint: %s", got)
 	}
 	for _, address := range []string{
+		"https://yeguodj.com/",
+		"https://www.yeguodj.com/",
 		"https://analyze.buxefaex.cc/",
 		"https://some-line.buxefaex.cc/drama/video/1/",
 		"https://some-backup.fzchosdi.cc/drama/video/1/",
+		"https://02e63b.fdeizvfw.cc/drama/video/1/",
+		"https://ygdj37.com/",
 		"https://delta.ygrwdsgt.cc/",
-		"https://yeguodj.com/",
 		"https://ygdj7.com/",
 	} {
 		if got := providerSourceForURL(address); got != sourceYeguo {
@@ -84,6 +90,8 @@ func TestYeguoDomainAliasesAndDefaultEndpoint(t *testing.T) {
 	}
 	for _, alias := range []string{
 		"analyze.buxefaex.cc",
+		"02e63b.fdeizvfw.cc",
+		"ygdj37.com",
 		"delta.ygrwdsgt.cc",
 		"yeguodj.com",
 		"ygdj7.com",
@@ -92,27 +100,56 @@ func TestYeguoDomainAliasesAndDefaultEndpoint(t *testing.T) {
 			t.Fatalf("yeguo source alias was not canonicalized: %s -> %s", alias, got)
 		}
 	}
+	if !isYeguoActiveSite("https://yeguodj.com") || !isYeguoActiveSite("https://www.yeguodj.com") ||
+		!isYeguoActiveSite("https://02e63b.fdeizvfw.cc") || isYeguoActiveSite("https://ygdj37.com") {
+		t.Fatal("current yeguo domains must be eligible for configuration discovery")
+	}
+	access := parseYeguoPublicConfiguration(`const config={version:"v0",mode:"CBC",padding:"Pkcs7",key:"2acf7e91e9864673",iv:"1c29882d3ddfcfd6",sign_key:"5589d41f92a597d016b037ac37db243d"}`)
+	if access == nil || string(access.key) != "2acf7e91e9864673" || string(access.iv) != "1c29882d3ddfcfd6" || string(access.signKey) != "5589d41f92a597d016b037ac37db243d" {
+		t.Fatalf("current yeguo public configuration was not parsed: %+v", access)
+	}
 }
 
+// TestYeguoTransitPageDiscoversCurrentLineDomains 验证「Yeguo Transit Page Discovers Current Line Domains」回归场景。
 func TestYeguoTransitPageDiscoversCurrentLineDomains(t *testing.T) {
-	encoded := base64.StdEncoding.EncodeToString([]byte(`<script>
-words = 'abandon,ability,analyze,chair'.split(',');
-lineAry = Vx.map(Vx.range(1, 3), function () { return location.protocol + '//' + words.random() + '.buxefaex.cc' });
-backupLine = Vx.map(Vx.range(1, 3), function () { return location.protocol + '//' + words.random() + '.fzchosdi.cc'; });
-</script>`))
-	sites := yeguoTransitSites(`<script>document.write(Base64.decode("` + encoded + `"));</script>`)
-	want := []string{"https://analyze.buxefaex.cc", "https://ability.buxefaex.cc", "https://abandon.buxefaex.cc", "https://analyze.fzchosdi.cc"}
-	for _, site := range want {
-		found := false
-		for _, candidate := range sites {
-			found = found || candidate == site
-		}
-		if !found {
-			t.Fatalf("transit discovery missed %s in %v", site, sites)
+	publications := yeguoPublicationSites(`<a href="https://ygdj37.com">最新地址</a><a href="https://yeguodj.com">永久入口</a>`)
+	if len(publications) != 1 || publications[0] != "https://ygdj37.com" {
+		t.Fatalf("latest publication address was not parsed: %v", publications)
+	}
+	sites := yeguoTransitSites(`<a href="https://02e63b.fdeizvfw.cc">线路一</a>
+<a href="https://a74af3.fdeizvfw.cc">线路二</a>
+<a href="https://a5f629.fdeizvfw.cc">线路三</a>
+<a href="https://ignored.fdeizvfw.cc">额外线路</a>`)
+	want := []string{"https://02e63b.fdeizvfw.cc", "https://a74af3.fdeizvfw.cc", "https://a5f629.fdeizvfw.cc"}
+	if len(sites) != len(want) {
+		t.Fatalf("unexpected yeguo line count: %v", sites)
+	}
+	for index := range want {
+		if sites[index] != want[index] {
+			t.Fatalf("wrong yeguo line order: %v", sites)
 		}
 	}
 }
 
+func TestYeguoPublicationDiscoveryReturnsThreeCurrentSites(t *testing.T) {
+	d := sourceFixtureDownloader(t, func(request *http.Request) (*http.Response, error) {
+		switch request.URL.Host {
+		case "yeguodj.com":
+			return sourceFixtureResponse(request, http.StatusOK, `<a href="https://ygdj37.com">野果最新地址</a>`), nil
+		case "ygdj37.com":
+			return sourceFixtureResponse(request, http.StatusOK, `<a href="https://02e63b.fdeizvfw.cc">线路一</a><a href="https://a74af3.fdeizvfw.cc">线路二</a><a href="https://a5f629.fdeizvfw.cc">线路三</a>`), nil
+		default:
+			return nil, fmt.Errorf("unexpected yeguo publication request: %s", request.URL)
+		}
+	})
+	sites := d.yeguoClient().discoverTransitSites(context.Background())
+	want := []string{"https://02e63b.fdeizvfw.cc", "https://a74af3.fdeizvfw.cc", "https://a5f629.fdeizvfw.cc"}
+	if !reflect.DeepEqual(sites, want) {
+		t.Fatalf("wrong publication lines: got %v want %v", sites, want)
+	}
+}
+
+// TestProviderCatalogUpdateDefaultsToFiftyYeguoPostPages 验证「Provider Catalog Update Defaults To Fifty Yeguo Post Pages」回归场景。
 func TestProviderCatalogUpdateDefaultsToFiftyYeguoPostPages(t *testing.T) {
 	var pages []string
 	engine := sourceFixtureEngine(t, func(request *http.Request) (*http.Response, error) {
@@ -144,6 +181,7 @@ func TestProviderCatalogUpdateDefaultsToFiftyYeguoPostPages(t *testing.T) {
 	}
 }
 
+// TestProviderCatalogUpdateKeepsSinglePageContinuation 验证「Provider Catalog Update Keeps Single Page Continuation」回归场景。
 func TestProviderCatalogUpdateKeepsSinglePageContinuation(t *testing.T) {
 	var pages []string
 	engine := sourceFixtureEngine(t, func(request *http.Request) (*http.Response, error) {
@@ -173,6 +211,7 @@ func TestProviderCatalogUpdateKeepsSinglePageContinuation(t *testing.T) {
 	}
 }
 
+// TestYeguoCatalogAcceptsSourcePageSize 验证「Yeguo Catalog Accepts Source Page Size」回归场景。
 func TestYeguoCatalogAcceptsSourcePageSize(t *testing.T) {
 	d := providerParityDownloader(t, func(request *http.Request, form url.Values) (*http.Response, error) {
 		if request.URL.Host != "api.yeguo.test" || request.URL.Path != "/api/theater/exploreList" {
@@ -196,6 +235,7 @@ func TestYeguoCatalogAcceptsSourcePageSize(t *testing.T) {
 	}
 }
 
+// TestProviderCatalogRankingsUseProviderCatalogPages 验证「Provider Catalog Rankings Use Provider Catalog Pages」回归场景。
 func TestProviderCatalogRankingsUseProviderCatalogPages(t *testing.T) {
 	t.Run("huangju", func(t *testing.T) {
 		d := providerParityDownloader(t, func(request *http.Request, form url.Values) (*http.Response, error) {
@@ -247,6 +287,7 @@ func TestProviderCatalogRankingsUseProviderCatalogPages(t *testing.T) {
 	})
 }
 
+// TestHuangjuPlaybackUsesSignedCookiesForPlaylist 验证「Huangju Playback Uses Signed Cookies For Playlist」回归场景。
 func TestHuangjuPlaybackUsesSignedCookiesForPlaylist(t *testing.T) {
 	var sawCookie bool
 	var mediaURL string
@@ -283,6 +324,7 @@ func TestHuangjuPlaybackUsesSignedCookiesForPlaylist(t *testing.T) {
 	}
 }
 
+// TestProviderMediaCredentialsLimitOriginAndUseBackupAddresses 验证「Provider Media Credentials Limit Origin And Use Backup Addresses」回归场景。
 func TestProviderMediaCredentialsLimitOriginAndUseBackupAddresses(t *testing.T) {
 	primary := "https://media.example.test/main.mp4"
 	backup := "https://media.example.test/backup.mp4"
@@ -306,6 +348,7 @@ func TestProviderMediaCredentialsLimitOriginAndUseBackupAddresses(t *testing.T) 
 	}
 }
 
+// TestProviderDSDMediaSigningPropagatesFetchErrors 验证「Provider DSD Media Signing Propagates Fetch Errors」回归场景。
 func TestProviderDSDMediaSigningPropagatesFetchErrors(t *testing.T) {
 	d := rankingTestDownloader(t, func(request *http.Request) (*http.Response, error) {
 		if !strings.Contains(request.URL.Path, "/addons/vplayer/") {

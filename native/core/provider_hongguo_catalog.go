@@ -28,10 +28,12 @@ type libraryUpdateKey struct{}
 
 type libraryKnownKey struct{}
 
+// fetchHongguoAppCatalog 获取红果App目录。
 func (downloader *Downloader) fetchHongguoAppCatalog(ctx context.Context) ([]Drama, error) {
 	return downloader.fetchHongguoAppCatalogCategory(ctx, "")
 }
 
+// fetchHongguoAppCatalogCategory 获取红果App目录分类。
 func (downloader *Downloader) fetchHongguoAppCatalogCategory(ctx context.Context, category string) ([]Drama, error) {
 	genres := hongguoAppGenres
 	if category != "" {
@@ -62,8 +64,8 @@ func (downloader *Downloader) fetchHongguoAppCatalogCategory(ctx context.Context
 	if pageLimit < 1 {
 		pageLimit = defaultConfig().MaxPagesPerSort
 	}
-	if pageLimit > 200 {
-		pageLimit = 200
+	if pageLimit > 3 {
+		pageLimit = 3
 	}
 	headLimit := min(pageLimit, 3)
 	roundLimit := pageLimit
@@ -80,6 +82,9 @@ func (downloader *Downloader) fetchHongguoAppCatalogCategory(ctx context.Context
 	scans := make([]feedScan, len(genres))
 	for index, genre := range genres {
 		cursor := state.Feeds[feedKey(genre.key)]
+		if refresh, _ := ctx.Value(sourceRuleRefreshKey{}).(bool); refresh && !more {
+			cursor = hongguoCatalogCursor{}
+		}
 		if !more && cursor.Initialized {
 			scans[index].head = true
 			scans[index].tail = cursor
@@ -92,6 +97,13 @@ func (downloader *Downloader) fetchHongguoAppCatalogCategory(ctx context.Context
 	var dramas []Drama
 	var failures []error
 	for round := 0; round < roundLimit; round++ {
+		if round > 0 {
+			select {
+			case <-time.After(150 * time.Millisecond):
+			case <-ctx.Done():
+				return dramas, ctx.Err()
+			}
+		}
 		active := false
 		for index, genre := range genres {
 			scan := &scans[index]
@@ -99,31 +111,34 @@ func (downloader *Downloader) fetchHongguoAppCatalogCategory(ctx context.Context
 				continue
 			}
 			if err := ctx.Err(); err != nil {
+				if len(dramas) > 0 {
+					return dramas, nil
+				}
 				return dramas, err
 			}
 			active = true
 			cursor := scan.cursor
-			if age := time.Since(cursor.UpdatedAt); age < 0 || age > 30*time.Minute {
-				cursor.SessionID = ""
-			}
+			// 无状态翻页：session_id 续页在 CDN 上会随机返回空包，改为按 offset 直接取页。
+			cursor.SessionID = ""
 			payload := map[string]any{
-				"req_scene": genre.scene, "offset": cursor.Offset, "limit": 18,
+				"req_scene": genre.scene, "offset": cursor.Offset, "limit": 54,
 				"req_type": "only_content", "need_selector_panel": false, "client_req_type": 3,
-				"session_id": cursor.SessionID, "filter_ids": "",
+				"session_id": "", "filter_ids": "",
 				"select_items": map[string]any{
 					"genre": []string{genre.key}, "sort": []string{"online_time"}, "gender": []string{},
 					"category_dim_theme": []string{}, "category_dim_role": []string{}, "category_dim_epoch": []string{},
 					"online_time": []string{}, "creation_status": []string{},
 				},
 			}
-			if cursor.Offset > 0 {
+			if cursor.Offset > 0 && cursor.SessionID != "" {
 				payload["client_req_type"] = 2
 			}
 			var items []Drama
 			var nextCursor hongguoCatalogCursor
 			var pageErr error
 			newItems := 0
-			for attempt := 0; attempt < 2; attempt++ {
+			startLen := len(dramas)
+			for attempt := 0; attempt < 3; attempt++ {
 				result, err := downloader.hongguoAppRequest(ctx, http.MethodPost, "/reading/distribution/category/landpage/v/", nil, payload)
 				retryable := err == nil || cursor.SessionID != ""
 				items = nil
@@ -148,16 +163,27 @@ func (downloader *Downloader) fetchHongguoAppCatalogCategory(ctx context.Context
 				}
 				reportLibraryProgress(ctx, sourceHongguo, items, nil, false)
 				var backoff *requestBackoff
-				if attempt > 0 || !retryable || errors.As(err, &backoff) || ctx.Err() != nil {
+				_ = retryable
+				if errors.As(err, &backoff) || ctx.Err() != nil || attempt == 2 {
 					break
 				}
 				payload["session_id"] = ""
+				select {
+				case <-time.After(time.Duration(attempt+1) * time.Second):
+				case <-ctx.Done():
+					return dramas, ctx.Err()
+				}
 			}
 			if err := ctx.Err(); err != nil {
+				if len(dramas) > 0 {
+					return dramas, nil
+				}
 				return dramas, err
 			}
 			if pageErr != nil {
-				failures = append(failures, fmt.Errorf("%s: %w", genre.name, pageErr))
+				if len(dramas) == startLen {
+					failures = append(failures, fmt.Errorf("%s: %w", genre.name, pageErr))
+				}
 				scan.done = true
 				continue
 			}
@@ -193,6 +219,7 @@ func (downloader *Downloader) fetchHongguoAppCatalogCategory(ctx context.Context
 	return dramas, errors.Join(failures...)
 }
 
+// parseHongguoCatalogPage 解析红果目录页。
 func parseHongguoCatalogPage(result map[string]any, cursor hongguoCatalogCursor, category string) ([]Drama, hongguoCatalogCursor, error) {
 	data := nestedMap(result, "data")
 	rows, valid := data["video_data"].([]any)

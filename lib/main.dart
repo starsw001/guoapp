@@ -10,6 +10,7 @@ import 'package:window_manager/window_manager.dart';
 
 import 'core_bridge.dart';
 import 'app_layout.dart';
+import 'app_storage.dart';
 import 'app_orientation.dart';
 import 'app_theme.dart';
 import 'home_screen.dart';
@@ -21,15 +22,48 @@ import 'lan_controller.dart';
 import 'player_screen.dart';
 import 'video_enhancement_assets.dart';
 import 'diary_service.dart';
+import 'first_start_check.dart';
+import 'app_license.dart';
 
 Future<void> main(List<String> arguments) async {
   WidgetsFlutterBinding.ensureInitialized();
-  DiaryService.add('[App] 应用启动，版本: 0.2.64+71, 平台: ${Platform.operatingSystem}');
+  if (Platform.isWindows && arguments.firstOrNull == '--first-start-check') {
+    await windowManager.ensureInitialized();
+    await windowManager.hide();
+    MediaKit.ensureInitialized();
+    await runFirstStartCheck(arguments);
+    return;
+  }
+  if (arguments.firstOrNull != '--package-smoke') {
+    try {
+      await prepareAppStorage();
+    } catch (error) {
+      runApp(
+        MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: SelectableText(
+                  '无法读取当前版本的应用数据。请确认整个软件目录可写，或检查 app-data 中手动修改的 JSON。'
+                  '\n不会改用旧版或系统共享配置。原文件已保留。\n$error',
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      return;
+    }
+  }
+  DiaryService.add(
+    '[App] 应用启动，版本: $appVersion, 平台: ${Platform.operatingSystem}',
+  );
   if (Platform.isAndroid) {
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     SystemChrome.setSystemUIOverlayStyle(AppTheme.systemBars(Brightness.dark));
   }
-  if (Platform.isWindows) {
+  if (Platform.isWindows || Platform.isMacOS) {
     await windowManager.ensureInitialized();
   }
   MediaKit.ensureInitialized();
@@ -39,7 +73,7 @@ Future<void> main(List<String> arguments) async {
     return;
   }
   final device = await AppDevice.detect();
-  runApp(AppBootstrap(device: device));
+  runApp(LicensedApp(child: AppBootstrap(device: device)));
 }
 
 class AppBootstrap extends StatefulWidget {
@@ -113,13 +147,17 @@ class _AppBootstrapState extends State<AppBootstrap>
       error = null;
     });
     try {
+      await prepareAppStorage();
       final preferences = await SharedPreferences.getInstance();
       await _refreshDevice();
       await repository.initialize();
       if (mounted) {
         setState(() {
+          acknowledgeUpdateFrame();
           store = LocalStore(preferences);
           repository.access = store;
+          repository.scheduleSourceAddressRefresh();
+          store!.addListener(repository.scheduleSourceAddressRefresh);
           MediaLibrary.attach(repository, store!);
           LanController.current?.dispose();
           final link = LanController(
@@ -127,7 +165,7 @@ class _AppBootstrapState extends State<AppBootstrap>
             store!,
             kind: device.television
                 ? 'tv'
-                : Platform.isWindows
+                : Platform.isWindows || Platform.isMacOS
                 ? 'computer'
                 : 'phone',
           );

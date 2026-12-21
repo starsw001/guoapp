@@ -1,3 +1,4 @@
+import 'app_about.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -5,9 +6,10 @@ import 'package:flutter/services.dart';
 
 import 'app_layout.dart';
 import 'app_bottom_navigation.dart';
-import 'app_build.dart';
 import 'core_bridge.dart';
 import 'catalog_filters.dart';
+import 'hongguo_catalog_filters.dart';
+import 'huangguo_catalog_filters.dart';
 import 'catalog_browser.dart';
 import 'catalog_sort.dart';
 import 'catalog_sort_sheet.dart';
@@ -17,6 +19,7 @@ import 'detail_screen.dart';
 import 'playback_launch_screen.dart';
 import 'downloads_screen.dart';
 import 'local_store.dart';
+import 'updater.dart';
 import 'lan_screen.dart';
 import 'models.dart';
 import 'remote_widgets.dart';
@@ -24,6 +27,7 @@ import 'widgets.dart';
 import 'vip_icon.dart';
 import 'settings_screen.dart';
 import 'profiles_screen.dart';
+import 'piguo_access_screen.dart';
 import 'search_input.dart';
 import 'source_gate_dialog.dart';
 import 'source_gate_taps.dart';
@@ -70,14 +74,24 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _refreshingUpdatedCache = false;
   bool _selectionMode = false;
   bool _showRecommendations = false;
+  bool _showHongguoRankings = false;
+  int _hongguoRankingRefresh = 0;
   final _recentTaps = RepeatTapGate();
   String _sourceSignature = '';
   bool _catalogLoadScheduled = false;
+  String? _homeFallbackNotice;
+
+  bool get _piguoOnly =>
+      _group.sources.length == 1 && _group.sources.single.id == 'piguo';
+
+  bool get _piguoBlocked =>
+      _piguoOnly && _error != null && piguoAccessFailure(_error!);
 
   List<SourceGroup> get _sourceGroups {
-    final groups = SourceGroup.fromSources(widget.store.sources);
+    final groups = SourceGroup.fromSources(widget.store.visibleSources);
     return [
-      if (groups.length > 1) SourceGroup('all', '全部站源', widget.store.sources),
+      if (groups.length > 1)
+        SourceGroup('all', '全部站源', widget.store.visibleSources),
       ...groups,
     ];
   }
@@ -86,11 +100,15 @@ class _HomeScreenState extends State<HomeScreen> {
       _sourceGroups
           .where((group) => group.id == (_allSources ? 'all' : _source.groupId))
           .firstOrNull ??
-      SourceGroup(_source.groupId, _source.groupName, [_source]);
+      _sourceGroups.firstOrNull ??
+      const SourceGroup('empty', '暂无显示站源', []);
   bool get _onlineSearch => _group.sources.any((source) => source.onlineSearch);
   bool get _searchSuggestions =>
       _group.sources.any((source) => source.searchSuggestions);
   String get _searchHint {
+    if (_group.id == 'huangguoai') {
+      return '搜索黄果AI完整目录索引';
+    }
     final online = _group.sources
         .where((source) => source.onlineSearch)
         .toList();
@@ -103,7 +121,9 @@ class _HomeScreenState extends State<HomeScreen> {
         : '搜索$names及本机剧库';
   }
 
-  String get _category => _categorySelections[_group.id] ?? '';
+  String get _category => _group.id == 'hongguo'
+      ? hongguoWebSelection(_categorySelections[_group.id])
+      : _categorySelections[_group.id] ?? '';
   List<CatalogCategory> get _categories => _browser.categories(_group);
   String get _displayCategory =>
       _showRecommendations ? _recommendationCategory : _category;
@@ -140,12 +160,27 @@ class _HomeScreenState extends State<HomeScreen> {
     });
     if (!_showRecommendations &&
         _category.isNotEmpty &&
+        !(_group.id == 'hongguo' &&
+            hongguoWebCategories.any((entry) => entry.id == _category)) &&
         !_categories.any((entry) => entry.id == _category)) {
-      _changeCategory('');
+      _changeCategory(
+        _group.id == 'hongguo' ? _category.split(':').take(2).join(':') : '',
+      );
     }
   }
 
   Future<void> _refreshCatalog() async {
+    if (_group.id == 'hongguo') {
+      if (_showHongguoRankings) {
+        setState(() => _hongguoRankingRefresh++);
+        return;
+      }
+      if (!_showRecommendations) {
+        await _loadCategories(force: true);
+        if (mounted) await _load(force: true);
+        return;
+      }
+    }
     if (widget.repository.supportsSourceManagement) {
       if (_group.sources.any((source) => _updater.busy(source.id))) return;
       _pauseCatalog();
@@ -163,27 +198,32 @@ class _HomeScreenState extends State<HomeScreen> {
   /// 密码锁切换后可见站源会变，这里把当前站源归一化到仍然可见的站源。
   void _sourcesChanged() {
     if (!mounted) return;
-    final visible = widget.store.sources;
+    final visible = widget.store.visibleSources;
     final signature = visible.map((site) => site.id).join(',');
     if (signature == _sourceSignature) return;
-    final wasEmpty = _sourceSignature.isEmpty;
     _sourceSignature = signature;
     if (visible.isEmpty) {
+      _debounce?.cancel();
+      _generation++;
+      _categoryGeneration++;
+      unawaited(_browser.cancel());
+      unawaited(widget.repository.cancelSuggestions());
       setState(() {
         _items = [];
+        _selectedDramas.clear();
+        _selectionMode = false;
         _hasMore = false;
         _loading = false;
         _loadingMore = false;
+        _categoriesLoading = false;
       });
       return;
     }
-    final allowed = visible.map((site) => site.id).toSet();
-    if (!wasEmpty &&
-        allowed.contains(_source.id) &&
-        _source.id == widget.store.source) {
-      return;
-    }
-    _changeSource(SourceSite.byId(widget.store.source));
+    _changeSource(
+      SourceSite.byId(widget.store.visibleSource),
+      allSources: _allSources,
+      force: true,
+    );
   }
 
   void _catalogUpdated(String source) {
@@ -207,11 +247,11 @@ class _HomeScreenState extends State<HomeScreen> {
         _changedSources.clear();
         final updates = <String, Drama>{};
         for (final source in sources) {
-          if (!widget.store.allowsSource(source)) continue;
+          if (!widget.store.isSourceVisible(source)) continue;
           try {
             final cached = await widget.repository.cached(source);
             for (final drama in cached.items) {
-              if (widget.store.allowsSource(drama.source)) {
+              if (widget.store.isSourceVisible(drama.source)) {
                 updates[drama.id] = drama;
               }
             }
@@ -242,6 +282,11 @@ class _HomeScreenState extends State<HomeScreen> {
         if (_group.sources.any((source) => sources.contains(source.id))) {
           await _loadCategories(cacheOnly: true);
           if (mounted &&
+              sources.contains('huangguoai') &&
+              _onlineSearch &&
+              _search.text.trim().isNotEmpty) {
+            await _load();
+          } else if (mounted &&
               !_loading &&
               !_loadingMore &&
               (!_onlineSearch || _search.text.trim().isEmpty)) {
@@ -266,6 +311,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _pauseCatalog();
       setState(() {
         _showRecommendations = true;
+        _showHongguoRankings = false;
         _selectionMode = false;
         _selectedDramas.clear();
         _search.clear();
@@ -274,10 +320,15 @@ class _HomeScreenState extends State<HomeScreen> {
       });
       return;
     }
-    if (_category == category && !_showRecommendations) return;
+    if (_category == category &&
+        !_showRecommendations &&
+        !_showHongguoRankings) {
+      return;
+    }
     _debounce?.cancel();
     setState(() {
       _showRecommendations = false;
+      _showHongguoRankings = false;
       _selectionMode = false;
       _selectedDramas.clear();
       _categorySelections[_group.id] = category;
@@ -296,9 +347,18 @@ class _HomeScreenState extends State<HomeScreen> {
   void _swipeCategory(DragEndDetails details) {
     final velocity = details.primaryVelocity ?? 0;
     if (velocity.abs() < 240) return;
-    final categories = _displayCategories;
+    final categories = switch (_group.id) {
+      'hongguo' => hongguoWebCategories,
+      'huangguoai' => huangguoWebsiteCategories,
+      _ => _displayCategories,
+    };
     final index = categories.indexWhere(
-      (entry) => entry.id == _displayCategory,
+      (entry) =>
+          entry.id == _displayCategory ||
+          _group.id == 'hongguo' &&
+              _displayCategory.startsWith('${entry.id}:') ||
+          _group.id == 'huangguoai' &&
+              entry.id == huangguoWebsiteRoot(_displayCategory),
     );
     final next = index + (velocity < 0 ? 1 : -1);
     if (next >= 0 && next < categories.length) {
@@ -311,7 +371,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _televisionSearch();
       return;
     }
-    if (_showRecommendations) _changeCategory('');
+    if (_showRecommendations || _showHongguoRankings) _changeCategory('');
     final hadQuery = _search.text.isNotEmpty;
     setState(() {
       _searchVisible = !_searchVisible;
@@ -321,6 +381,10 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _openRankings() {
+    if (_group.id == 'hongguo') {
+      _changeHongguoSection('rankings');
+      return;
+    }
     _pauseCatalog();
     Navigator.push<void>(
       context,
@@ -332,6 +396,26 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
       ),
     );
+  }
+
+  void _changeHongguoSection(String section) {
+    if (section == 'recommendations') {
+      _changeCategory(_recommendationCategory);
+      return;
+    }
+    final ranking = section == 'rankings';
+    if (_showHongguoRankings == ranking && !_showRecommendations) return;
+    _pauseCatalog();
+    setState(() {
+      _showHongguoRankings = ranking;
+      _showRecommendations = false;
+      _selectionMode = false;
+      _selectedDramas.clear();
+      _search.clear();
+      _submittedQuery = '';
+      _searchVisible = false;
+    });
+    if (!ranking) unawaited(_load(useCache: true));
   }
 
   Future<void> _manageSources() async {
@@ -424,9 +508,11 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     _scroll.addListener(_onCatalogScroll);
-    _source = SourceSite.byId(widget.store.source);
+    _source = SourceSite.byId(widget.store.visibleSource);
     _allSources = widget.store.catalogView.allSources;
-    _sourceSignature = widget.store.sources.map((site) => site.id).join(',');
+    _sourceSignature = widget.store.visibleSources
+        .map((site) => site.id)
+        .join(',');
     _browser = CatalogBrowser(widget.repository);
     _updater = LibraryUpdater(
       widget.repository,
@@ -436,12 +522,15 @@ class _HomeScreenState extends State<HomeScreen> {
     _updater.startWatching();
     widget.store.addListener(_sourcesChanged);
     widget.repository.catalogUpdates.addListener(_metadataChanged);
-    if (widget.store.sources.isNotEmpty) {
+    if (widget.store.visibleSources.isNotEmpty) {
       _load(useCache: true);
       _loadCategories();
     } else {
       _loading = false;
     }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(maybeAutoCheckUpdate(context, widget.repository));
+    });
   }
 
   @override
@@ -465,6 +554,7 @@ class _HomeScreenState extends State<HomeScreen> {
   void _onCatalogScroll() {
     if (!mounted ||
         _showRecommendations ||
+        _showHongguoRankings ||
         !_hasMore ||
         _loading ||
         _loadingMore ||
@@ -479,6 +569,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _catalogLoadScheduled = false;
       if (!mounted ||
           _showRecommendations ||
+          _showHongguoRankings ||
           !_hasMore ||
           _loading ||
           _loadingMore ||
@@ -491,7 +582,9 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _metadataChanged() {
     final drama = widget.repository.catalogUpdates.latest;
-    if (!mounted || drama == null || !widget.store.allowsSource(drama.source)) {
+    if (!mounted ||
+        drama == null ||
+        !widget.store.isSourceVisible(drama.source)) {
       return;
     }
     _browser.updateDrama(drama);
@@ -510,13 +603,21 @@ class _HomeScreenState extends State<HomeScreen> {
     bool force = false,
     bool cacheOnly = false,
   }) async {
-    if (_showRecommendations) return;
+    if (_showRecommendations || _showHongguoRankings) return;
     if (more && (_loading || _loadingMore || !_hasMore)) return;
     final generation = ++_generation;
     final group = _group;
     final query = _onlineSearch ? _search.text.trim() : '';
+    final canFallback =
+        !more &&
+        group.id != 'piguo' &&
+        _search.text.trim().isEmpty &&
+        (_category.isEmpty ||
+            group.id == 'hongguo' && _category == hongguoWebSelection(null));
     setState(() {
       _error = null;
+      if (_homeFallbackNotice != null) _items = [];
+      _homeFallbackNotice = null;
       if (query.isNotEmpty) _categorySelections[group.id] = '';
       if (more) {
         _loadingMore = true;
@@ -526,7 +627,11 @@ class _HomeScreenState extends State<HomeScreen> {
         if (query != _submittedQuery) _items = [];
       }
     });
-    void accept(CatalogPage result, {bool cached = false}) {
+    void accept(
+      CatalogPage result, {
+      bool cached = false,
+      bool fallback = false,
+    }) {
       if (!mounted || generation != _generation) return;
       setState(() {
         _items = result.items;
@@ -534,11 +639,41 @@ class _HomeScreenState extends State<HomeScreen> {
         _submittedQuery = query;
         _loading = cached && !result.fresh;
         _loadingMore = false;
-        _error = result.warning.isEmpty ? null : result.warning;
+        _error = fallback || result.warning.isEmpty ? null : result.warning;
+        _homeFallbackNotice = fallback ? result.warning : null;
       });
-      unawaited(
-        saveUserChange(context, () => widget.store.refreshDramas(result.items)),
+      if (!fallback) {
+        unawaited(
+          saveUserChange(
+            context,
+            () => widget.store.refreshDramas(result.items),
+          ),
+        );
+      }
+    }
+
+    Future<bool> tryFallback() async {
+      if (!canFallback ||
+          !mounted ||
+          generation != _generation ||
+          _items.isNotEmpty) {
+        return false;
+      }
+      final page = await _browser.homeFallback(
+        group,
+        widget.store.visibleSources,
+        cacheOnly: cacheOnly,
       );
+      if (!mounted ||
+          generation != _generation ||
+          page.items.isEmpty ||
+          page.items.any(
+            (item) => !widget.store.isSourceVisible(item.source),
+          )) {
+        return false;
+      }
+      accept(page, fallback: true);
+      return true;
     }
 
     try {
@@ -552,8 +687,10 @@ class _HomeScreenState extends State<HomeScreen> {
         cacheOnly: cacheOnly,
         onCached: (result) => accept(result, cached: true),
       );
+      if (result.items.isEmpty && await tryFallback()) return;
       accept(result);
     } catch (error) {
+      if (await tryFallback()) return;
       if (!mounted || generation != _generation) return;
       setState(() {
         _loading = false;
@@ -563,14 +700,19 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  void _changeSource(SourceSite source, {bool allSources = false}) {
-    if (_source.id == source.id && _allSources == allSources) {
+  void _changeSource(
+    SourceSite source, {
+    bool allSources = false,
+    bool force = false,
+  }) {
+    if (!force && _source.id == source.id && _allSources == allSources) {
       return;
     }
     _debounce?.cancel();
     _search.clear();
     setState(() {
       _showRecommendations = false;
+      _showHongguoRankings = false;
       _selectionMode = false;
       _selectedDramas.clear();
       _source = source;
@@ -609,8 +751,9 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _submitSearch(String query) {
-    if (_showRecommendations) {
+    if (_showRecommendations || _showHongguoRankings) {
       _showRecommendations = false;
+      _showHongguoRankings = false;
       _categorySelections[_group.id] = '';
     }
     _selectionMode = false;
@@ -627,6 +770,8 @@ class _HomeScreenState extends State<HomeScreen> {
     }
     if (_onlineSearch) {
       _load();
+    } else if (_group.sources.any((source) => source.refreshHeadOnOpen)) {
+      unawaited(_load(useCache: true, force: true));
     } else {
       setState(() {});
     }
@@ -675,7 +820,7 @@ class _HomeScreenState extends State<HomeScreen> {
   });
 
   /// 连点「最近观看」6 次弹出站源密码锁（用于启用 / 关闭密码功能）。
-  /// 仅多源包（真果鉴）生效；红果鉴单源包无密码功能。
+  /// 仅多源包（真果赏）生效；红果赏单源包无密码功能。
   void _onNavSelected(int tab) {
     if (allSourcesEnabled && tab == 2) {
       if (_recentTaps.register(tab)) {
@@ -701,7 +846,7 @@ class _HomeScreenState extends State<HomeScreen> {
   void _selectDrama(Drama drama) {
     if (!widget.store.canDownload ||
         !widget.repository.supportsDownloads ||
-        !widget.store.allowsSource(drama.source)) {
+        !widget.store.isSourceVisible(drama.source)) {
       return;
     }
     if (!_selectedDramas.containsKey(drama.id) &&
@@ -794,9 +939,9 @@ class _HomeScreenState extends State<HomeScreen> {
     final query = _search.text.trim().toLowerCase();
     return sortCatalog(
       _items.where((drama) {
-        if (!widget.store.allowsSource(drama.source)) return false;
+        if (!widget.store.isSourceVisible(drama.source)) return false;
         if (_category.startsWith('local:') &&
-            categoryName(drama.category) != _category.substring(6)) {
+            !dramaCategoryNames(drama).contains(_category.substring(6))) {
           return false;
         }
         if (_hideVip && drama.source == 'huangdou' && drama.vip) {
@@ -890,7 +1035,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     icon: const Icon(Icons.sync_rounded),
                   ),
                 if (_tab == 0) ...[
-                  if (!_showRecommendations)
+                  if (!_showRecommendations && !_showHongguoRankings)
                     IconButton(
                       tooltip: '排序与筛选 · ${widget.store.catalogView.sort.label}',
                       onPressed: _chooseCatalogView,
@@ -904,12 +1049,13 @@ class _HomeScreenState extends State<HomeScreen> {
                   IconButton(
                     key: const ValueKey('open-rankings'),
                     tooltip: '榜单',
-                    onPressed: widget.store.sources.isEmpty
+                    onPressed: widget.store.visibleSources.isEmpty
                         ? null
                         : _openRankings,
                     icon: const Icon(Icons.leaderboard_outlined),
                   ),
                   if (!_showRecommendations &&
+                      !_showHongguoRankings &&
                       widget.store.canDownload &&
                       widget.repository.supportsDownloads)
                     IconButton(
@@ -942,7 +1088,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           (source) => _updater.busy(source.id),
                         ),
                     tooltip: '更新剧库',
-                    onPressed: widget.store.sources.isEmpty
+                    onPressed: widget.store.visibleSources.isEmpty
                         ? null
                         : _refreshCatalog,
                   ),
@@ -973,18 +1119,10 @@ class _HomeScreenState extends State<HomeScreen> {
                     } else if (value == 'display') {
                       _chooseDisplayMode();
                     } else if (value == 'about') {
-                      showAboutDialog(
+                      showDialog<void>(
                         context: context,
-                        applicationName: appName,
-                        applicationVersion: AppLayout.versionOf(context),
-                        applicationIcon: const Icon(
-                          Icons.play_circle_filled_rounded,
-                          size: 48,
-                          color: Color(0xFFFF765F),
-                        ),
-                        children: [
-                          const Text('独立运行，打开即可浏览和播放。观看记录与追剧收藏保存在当前设备。'),
-                        ],
+                        builder: (_) =>
+                            AppAboutDialog(repository: widget.repository),
                       );
                     }
                   },
@@ -995,7 +1133,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       PopupMenuItem(
                         value: 'update',
                         enabled:
-                            widget.store.sources.isNotEmpty &&
+                            widget.store.visibleSources.isNotEmpty &&
                             !_group.sources.any(
                               (source) => _updater.busy(source.id),
                             ),
@@ -1090,10 +1228,22 @@ class _HomeScreenState extends State<HomeScreen> {
                 ],
                 Expanded(
                   child: _tab == 0
-                      ? widget.store.sources.isEmpty
-                            ? const StatusPanel(
-                                title: '暂无可用站源',
-                                message: '请联系管理员为当前用户开放站源。',
+                      ? widget.store.visibleSources.isEmpty
+                            ? StatusPanel(
+                                title: '暂无显示站源',
+                                message: widget.store.sources.isEmpty
+                                    ? '请联系管理员为当前用户开放站源。'
+                                    : '站源已全部隐藏，请到站源管理取消隐藏。',
+                                action: '站源管理',
+                                onRetry: () => Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (_) => SourcesScreen(
+                                      repository: widget.repository,
+                                      store: widget.store,
+                                    ),
+                                  ),
+                                ),
                               )
                             : _catalog(selectionInBody: desktop || television)
                       : _tab == 3
@@ -1173,11 +1323,65 @@ class _HomeScreenState extends State<HomeScreen> {
     ),
   );
 
+  Widget _hongguoNavigation() => Padding(
+    padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+    child: Align(
+      alignment: Alignment.centerLeft,
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 6,
+        children: [
+          for (final section in const {
+            'categories': '分类',
+            'rankings': '榜单',
+            'recommendations': '推荐',
+          }.entries)
+            ChoiceChip(
+              key: ValueKey('hongguo-section-${section.key}'),
+              label: Text(section.value),
+              avatar: Icon(
+                section.key == 'rankings'
+                    ? Icons.leaderboard_outlined
+                    : section.key == 'recommendations'
+                    ? Icons.auto_awesome_outlined
+                    : Icons.category_outlined,
+                size: 18,
+              ),
+              showCheckmark: false,
+              selected: section.key == 'rankings'
+                  ? _showHongguoRankings
+                  : section.key == 'recommendations'
+                  ? _showRecommendations
+                  : !_showHongguoRankings && !_showRecommendations,
+              onSelected: (_) => _changeHongguoSection(section.key),
+            ),
+        ],
+      ),
+    ),
+  );
+
   Widget _catalog({required bool selectionInBody}) {
+    if (_group.id == 'hongguo' && _showHongguoRankings) {
+      return Column(
+        children: [
+          _hongguoNavigation(),
+          Expanded(
+            child: RankingsScreen(
+              repository: widget.repository,
+              store: widget.store,
+              initialGroup: 'hongguo',
+              embedded: true,
+              refreshToken: _hongguoRankingRefresh,
+            ),
+          ),
+        ],
+      );
+    }
     final items = _visible;
     final television = AppLayout.isTelevision(context);
     return Column(
       children: [
+        if (_group.id == 'hongguo') _hongguoNavigation(),
         if (_searchVisible && !television)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
@@ -1231,28 +1435,69 @@ class _HomeScreenState extends State<HomeScreen> {
               ],
             ),
           ),
-        CatalogFilters(
-          key: ValueKey('filters-${_group.id}'),
-          categories: _displayCategories,
-          category: _displayCategory,
-          error: _categoriesError,
-          onCategory: _changeCategory,
-          onRetry: () => _loadCategories(force: true),
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (_supportsVipFilter)
-                IconButton(
-                  tooltip: widget.store.hideVip ? 'VIP：隐藏' : 'VIP：显示',
-                  onPressed: () => saveUserChange(
-                    context,
-                    () => widget.store.setHideVip(!widget.store.hideVip),
+        if (_group.id == 'hongguo' && !_showRecommendations)
+          HongguoCatalogFilters(
+            categories: _categories,
+            category: _category,
+            onCategory: _changeCategory,
+            onRetry: () => _loadCategories(force: true),
+            error: _categoriesError,
+          )
+        else if (_group.id == 'huangguoai')
+          HuangguoCatalogFilters(
+            categories: _categories,
+            category: _category,
+            onCategory: _changeCategory,
+            onRetry: () => _loadCategories(force: true),
+            error: _categoriesError,
+          )
+        else
+          CatalogFilters(
+            key: ValueKey('filters-${_group.id}'),
+            categories: _displayCategories,
+            category: _displayCategory,
+            error: _categoriesError,
+            onCategory: _changeCategory,
+            onRetry: () => _loadCategories(force: true),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (_supportsVipFilter)
+                  IconButton(
+                    tooltip: widget.store.hideVip ? 'VIP：隐藏' : 'VIP：显示',
+                    onPressed: () => saveUserChange(
+                      context,
+                      () => widget.store.setHideVip(!widget.store.hideVip),
+                    ),
+                    icon: VipIcon(hidden: widget.store.hideVip),
                   ),
-                  icon: VipIcon(hidden: widget.store.hideVip),
-                ),
-            ],
+              ],
+            ),
           ),
-        ),
+        if (_group.sources.any((source) => source.id == 'huangguoai') &&
+            _updater.status('huangguoai')?.operation == 'refreshAll')
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+            child: Row(
+              children: [
+                Icon(
+                  _updater.busy('huangguoai')
+                      ? Icons.sync_rounded
+                      : Icons.library_books_outlined,
+                  size: 18,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '黄果AI：${_updater.status('huangguoai')!.displayStage} · 已保存 ${_updater.status('huangguoai')!.count} 部'
+                    '${_updater.status('huangguoai')!.displayError.isEmpty ? '' : ' · ${_updater.status('huangguoai')!.displayError}'}',
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+          ),
         if (_showRecommendations)
           Expanded(
             child: GestureDetector(
@@ -1267,6 +1512,11 @@ class _HomeScreenState extends State<HomeScreen> {
         else ...[
           if (_loading && _items.isNotEmpty)
             const LinearProgressIndicator(minHeight: 2),
+          if (_homeFallbackNotice case final notice?)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              child: Text(notice, textAlign: TextAlign.center),
+            ),
           Expanded(
             child: GestureDetector(
               onHorizontalDragEnd: television ? null : _swipeCategory,
@@ -1283,14 +1533,30 @@ class _HomeScreenState extends State<HomeScreen> {
                     )
                   : _items.isEmpty && _error != null
                   ? StatusPanel(
-                      title: '暂时无法加载',
-                      message: _error!,
-                      onRetry: () => _load(force: true),
+                      title: _piguoBlocked ? '皮果需要原站验证' : '暂时无法加载',
+                      message: _piguoBlocked
+                          ? '${_error!}\n\n请先到“站源管理”，在皮果卡片点击“皮果验证管理”完成原站验证；连接成功后返回皮果即可重新加载。'
+                          : _error!,
+                      onRetry: _piguoBlocked
+                          ? () => unawaited(_manageSources())
+                          : () => _load(force: true),
+                      action: _piguoBlocked ? '去站源管理完成验证' : '重试',
                       secondaryAction:
                           widget.repository.supportsSourceManagement
-                          ? TextButton(
-                              onPressed: _manageSources,
-                              child: const Text('站源诊断'),
+                          ? Wrap(
+                              alignment: WrapAlignment.center,
+                              children: [
+                                if (_piguoBlocked)
+                                  TextButton(
+                                    onPressed: () => _load(force: true),
+                                    child: const Text('重新请求'),
+                                  ),
+                                if (!_piguoBlocked)
+                                  TextButton(
+                                    onPressed: _manageSources,
+                                    child: const Text('站源诊断'),
+                                  ),
+                              ],
                             )
                           : null,
                       icon: Icons.wifi_off_rounded,
@@ -1300,7 +1566,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       title: '没有找到匹配的短剧',
                       message: _hideVip
                           ? '可以换个搜索词，或显示 VIP 内容。'
-                          : widget.store.sources.length > 1
+                          : widget.store.visibleSources.length > 1
                           ? '可以换个搜索词或切换站源。'
                           : '可以换个搜索词，或刷新后重试。',
                       onRetry:
